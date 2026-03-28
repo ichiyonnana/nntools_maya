@@ -37,7 +37,7 @@ class NN_ToolWindow(object):
         "nnstraighten",
         "nnlattice",
         "nnlauncher",
-        "altunt",
+        "nnnormal",
         "nnvcolor",
         "nnskin",
         "nnsubdiv",
@@ -250,8 +250,8 @@ class NN_ToolWindow(object):
 
     def onNormal(self, *args):
         """"""
-        import altunt.core
-        altunt.core.main()
+        import nnnormal.core
+        nnnormal.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
 
