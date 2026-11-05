@@ -595,15 +595,15 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label='Flip')
-                ui.button(label='X', c=self.onFlipX, bgc=ui.color_x, width=ui.width2)
-                ui.button(label='Y', c=self.onFlipY, bgc=ui.color_y, width=ui.width2)
-                ui.button(label='Z', c=self.onFlipZ, bgc=ui.color_z, width=ui.width2)
+                ui.button(label='Flip X', c=self.onFlipX, bgc=ui.color_x, width=ui.width2)
+                ui.button(label='Flip Y', c=self.onFlipY, bgc=ui.color_y, width=ui.width2)
+                ui.button(label='Flip Z', c=self.onFlipZ, bgc=ui.color_z, width=ui.width2)
 
             with ui.row_layout():
                 ui.header(label='Flatten')
-                ui.button(label='X', c=self.onFlattenX, bgc=ui.color_x, width=ui.width2)
-                ui.button(label='Y', c=self.onFlattenY, bgc=ui.color_y, width=ui.width2)
-                ui.button(label='Z', c=self.onFlattenZ, bgc=ui.color_z, width=ui.width2)
+                ui.button(label='Flatten X', c=self.onFlattenX, bgc=ui.color_x, width=ui.width2)
+                ui.button(label='Flatten Y', c=self.onFlattenY, bgc=ui.color_y, width=ui.width2)
+                ui.button(label='Flatten Z', c=self.onFlattenZ, bgc=ui.color_z, width=ui.width2)
 
             ui.separator(width=separator_width)
 
