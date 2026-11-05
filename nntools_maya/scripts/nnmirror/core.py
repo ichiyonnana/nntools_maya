@@ -676,7 +676,6 @@ class NN_ToolWindow(object):
                 ui.header(label='bind')
                 ui.button(label='bind Op', c=self.onBindOptions, dgc=self.onBind, annotation="L: Bind Options\nM: Auto")
                 ui.button(label='unbind', c=self.onUnbind, dgc=self.onUnbindOptions, annotation="L: Unbind\nM: Options")
-                ui.button(label='unlockTRS [lock]', c=self.onUnlockTRS, dgc=self.onLockTRS, annotation="L: Unlock\nM: Lock")
 
             with ui.row_layout():
                 ui.header(label='')
@@ -1255,14 +1254,6 @@ class NN_ToolWindow(object):
 
     def onUnbindOptions(self, *args):
         mel.eval('DetachSkinOptions')
-
-    def onUnlockTRS(self, *args):
-        for obj in cmds.ls(selection=True, flatten=True, type="transform"):
-            nu.unlock_trs(obj)
-
-    def onLockTRS(self, *args):
-        for obj in cmds.ls(selection=True, flatten=True, type="transform"):
-            nu.lock_trs(obj)
 
     def onResetPose(self, *args):
         """バインドポーズに保存されたTRSのうち、現在選択中のジョイントとその子孫のみ現在の TRS でバインドポーズを上書きする"""
