@@ -35,6 +35,38 @@ def mirror_objects(objects=None, axis=0, direction=1, cut=False, center_toleranc
 
     objects = cmds.ls(selection=True, flatten=True)
 
+    # 名前の末尾が _asym のオブジェクトは非対称シンメトリ処理を行わない
+    owner_names = {}
+    asym_objects = []
+    targets = []
+
+    for item in objects:
+        node_name = item.split('.')[0]
+
+        if node_name not in owner_names:
+            node = cmds.ls(node_name, long=True)[0]
+
+            if cmds.objectType(node) == 'mesh':
+                node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+
+            owner_names[node_name] = node.split('|')[-1]
+
+        owner_name = owner_names[node_name]
+
+        if owner_name.endswith('_asym'):
+            if owner_name not in asym_objects:
+                asym_objects.append(owner_name)
+        else:
+            targets.append(item)
+
+    if asym_objects:
+        cmds.warning("_asym 付きオブジェクトのミラー処理をスキップしました: %s" % ", ".join(asym_objects))
+
+    if not targets:
+        return
+
+    objects = targets
+
     if cmds.objectType(objects[0]) in ('transform', 'mesh'):
         # オブジェクトで反復
         for obj in objects:
@@ -59,7 +91,7 @@ def mirror_objects(objects=None, axis=0, direction=1, cut=False, center_toleranc
                 cmds.bakePartialHistory(obj, ppt=True)
     else:
         # コンポーネント
-        cmds.polyMirrorFace(cutMesh=1, axis=axis, axisDirection=direction, mergeMode=merge_mode, mergeThresholdType=1, mergeThreshold=0.01, mirrorAxis=1, mirrorPosition=0, smoothingAngle=180, flipUVs=0, ch=1)
+        cmds.polyMirrorFace(objects, cutMesh=1, axis=axis, axisDirection=direction, mergeMode=merge_mode, mergeThresholdType=1, mergeThreshold=0.01, mirrorAxis=1, mirrorPosition=0, smoothingAngle=180, flipUVs=0, ch=1)
 
 
 def export_weight(objects=None, specified_name=None):
