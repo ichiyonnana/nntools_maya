@@ -232,6 +232,7 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
         specified_name (str, optional): ウェイトを読み込む際のファイル名。省略時はオブジェクト名。temp_mode よりも優先される. Defaults to None.
     """
     current_selections = cmds.ls(selection=True)
+    vertex_indices = {}
 
     if not objects:
         objects = cmds.ls(selection=True, flatten=True)
@@ -239,8 +240,43 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
         if not objects:
             raise(Exception("no targets"))
 
+        # 選択頂点はオブジェクトごとにまとめ、そのオブジェクトは選択頂点にだけインポートする
+        targets = []
+
+        for item in objects:
+            match = re.match(r'^(.+)\.vtx\[(\d+)\]$', item)
+
+            if match:
+                node = match.group(1)
+
+                if node not in vertex_indices:
+                    vertex_indices[node] = []
+                    targets.append(node)
+
+                vertex_indices[node].append(int(match.group(2)))
+
+            else:
+                targets.append(item)
+
+        objects = targets
+
     elif not isinstance(objects, list):
         raise(Exception())
+
+    # skinCluster を持たないメッシュは既存のウェイトが無く部分インポートできないため、全体にインポートするかを選ばせる
+    unskined_objects = [node for node in vertex_indices if not cmds.ls(cmds.listHistory(node), type="skinCluster")]
+
+    if unskined_objects:
+        import_all = "全体にインポートする"
+        cancel = "キャンセル"
+        result = cmds.confirmDialog(title="Import Weight", message="ウェイトを持たないメッシュに部分インポートを試みました", button=[import_all, cancel], cancelButton=cancel, dismissString=cancel)
+
+        if result == cancel:
+
+            return
+
+        for node in unskined_objects:
+            del vertex_indices[node]
 
     currentScene = cmds.file(q=True, sn=True)
     dir = re.sub(r'/scenes/.+$', '/weights/', currentScene, 1)
@@ -283,12 +319,23 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                 print("The following joints do not exist in the scene:")
                 print(joints_not_exist)
 
+            if obj in vertex_indices:
+                _import_weight_partial(obj, vertex_indices[obj], nu.list_diff(influence_list, joints_not_exist), dir, filename, method)
+                continue
+
             # バインド済なら一度アンバインドする
-            if unbind:
+            # 全体へのインポートを選んだ skinCluster を持たないメッシュは、バインドしないとインポート先が無い
+            if unbind or obj in unskined_objects:
                 skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
                 skincluster = skincluster_list[0] if skincluster_list else ""
                 if skincluster != "":
-                    cmds.dagPose(cmds.skinCluster(skincluster, q=True, influence=True), bp=True, restore=True)
+                    # インフルエンスが複数のメッシュのバインドポーズに属すとインフルエンスからは引けないため、skinCluster のバインドポーズを使う
+                    # バインドポーズが無い場合は今のポーズのままアンバインドする
+                    bind_poses = cmds.listConnections(skincluster + ".bindPose", type="dagPose")
+
+                    if bind_poses:
+                        cmds.dagPose(name=bind_poses[0], restore=True)
+
                     cmds.skinCluster(obj, e=True, unbind=True)
 
                 # ウェイトファイルに保存されていたインフルエンスだけで改めてバインドする
@@ -307,6 +354,68 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
             cmds.skinCluster(skincluster, e=True, forceNormalizeWeights=True)
 
     cmds.select(current_selections, replace=True)
+
+
+def _import_weight_partial(obj, vertex_indices, influences, dir, filename, method):
+    """バインド済みのオブジェクトの指定頂点にだけウェイトファイルのウェイトをインポートし、他の頂点は現在のウェイトを維持する
+
+    ファイルのインフルエンスのうち skinCluster に無いものは追加するため、インフルエンスは現在のものとファイルのものの和集合になる。
+
+    Args:
+        obj (str): 対象のオブジェクト。skinCluster を持つこと
+        vertex_indices (list[int]): インポートする頂点のインデックス
+        influences (list[str]): ウェイトファイルのインフルエンスのうちシーンに存在するもの
+        dir (str): ウェイトファイルのディレクトリ
+        filename (str): ウェイトファイル名
+        method (str): バインドメソッド
+    """
+    skincluster = cmds.ls(cmds.listHistory(obj), type="skinCluster")[0]
+
+    slist = om.MSelectionList()
+    slist.add(obj)
+    slist.add(skincluster)
+    dp_obj = slist.getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+
+    # 足りないインフルエンスを weight 0 で追加し、現在のウェイトを変えずに和集合の列順で取得できるようにする
+    current_influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
+    missing = nu.list_diff(influences, current_influences)
+
+    if missing:
+        cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+
+    all_influences = current_influences + missing
+    index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+    influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+
+    weights = list(fn_skin.getWeights(dp_obj, all_vtx_comp, influence_indices))
+
+    # deformerWeights は全頂点を書き換えるので、インポート結果から選択頂点の分だけを取り出して現在のウェイトに上書きする
+    normalize_weights = cmds.getAttr(skincluster + ".normalizeWeights")
+    cmds.setAttr(skincluster + ".normalizeWeights", 0)
+    cmds.deformerWeights(filename, im=True, method=method, deformer=skincluster, path=dir)
+    imported_weights = fn_skin.getWeights(dp_obj, all_vtx_comp, influence_indices)
+
+    count = len(all_influences)
+    file_columns = {i for i, influence in enumerate(all_influences) if influence in influences}
+
+    for vertex_index in vertex_indices:
+        base = vertex_index * count
+
+        # ファイルに無いインフルエンスのウェイトは残さない
+        row = [imported_weights[base + c] if c in file_columns else 0.0 for c in range(count)]
+        total = sum(row)
+
+        # ファイルにウェイトが無い頂点は 0 にせず現在のウェイトを維持する
+        if total > 0:
+            weights[base:base + count] = [w / total for w in row]
+
+    fn_skin.setWeights(dp_obj, all_vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
+    cmds.setAttr(skincluster + ".normalizeWeights", normalize_weights)
 
 
 def fast_export_weight(objects=None, specified_name=None):
@@ -446,7 +555,13 @@ def fast_import_weight(objects=None, specified_name=None):
         # バインド済なら一度アンバインドする
         skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
         if skincluster_list:
-            cmds.dagPose(cmds.skinCluster(skincluster_list[0], q=True, influence=True), bp=True, restore=True)
+            # インフルエンスが複数のメッシュのバインドポーズに属すとインフルエンスからは引けないため、skinCluster のバインドポーズを使う
+            # バインドポーズが無い場合は今のポーズのままアンバインドする
+            bind_poses = cmds.listConnections(skincluster_list[0] + ".bindPose", type="dagPose")
+
+            if bind_poses:
+                cmds.dagPose(name=bind_poses[0], restore=True)
+
             cmds.skinCluster(obj, e=True, unbind=True)
 
         # ウェイトファイルに保存されていたインフルエンスだけで改めてバインドする
