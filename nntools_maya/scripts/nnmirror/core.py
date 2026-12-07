@@ -13,7 +13,6 @@ import nnutil.core as nu
 import nnutil.misc as nm
 import nnutil.display as nd
 import nnutil.ui as ui
-import nnskin.core as nnskin
 
 import plugin_util.snapshotState as ss
 
@@ -35,6 +34,38 @@ def mirror_objects(objects=None, axis=0, direction=1, cut=False, center_toleranc
         merge_mode = 1
 
     objects = cmds.ls(selection=True, flatten=True)
+
+    # 名前の末尾が _asym のオブジェクトは非対称シンメトリ処理を行わない
+    owner_names = {}
+    asym_objects = []
+    targets = []
+
+    for item in objects:
+        node_name = item.split('.')[0]
+
+        if node_name not in owner_names:
+            node = cmds.ls(node_name, long=True)[0]
+
+            if cmds.objectType(node) == 'mesh':
+                node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+
+            owner_names[node_name] = node.split('|')[-1]
+
+        owner_name = owner_names[node_name]
+
+        if owner_name.endswith('_asym'):
+            if owner_name not in asym_objects:
+                asym_objects.append(owner_name)
+        else:
+            targets.append(item)
+
+    if asym_objects:
+        cmds.warning("_asym 付きオブジェクトのミラー処理をスキップしました: %s" % ", ".join(asym_objects))
+
+    if not targets:
+        return
+
+    objects = targets
 
     if cmds.objectType(objects[0]) in ('transform', 'mesh'):
         # オブジェクトで反復
@@ -60,7 +91,64 @@ def mirror_objects(objects=None, axis=0, direction=1, cut=False, center_toleranc
                 cmds.bakePartialHistory(obj, ppt=True)
     else:
         # コンポーネント
-        cmds.polyMirrorFace(cutMesh=1, axis=axis, axisDirection=direction, mergeMode=merge_mode, mergeThresholdType=1, mergeThreshold=0.01, mirrorAxis=1, mirrorPosition=0, smoothingAngle=180, flipUVs=0, ch=1)
+        cmds.polyMirrorFace(objects, cutMesh=1, axis=axis, axisDirection=direction, mergeMode=merge_mode, mergeThresholdType=1, mergeThreshold=0.01, mirrorAxis=1, mirrorPosition=0, smoothingAngle=180, flipUVs=0, ch=1)
+
+
+def cut_half(axis=0, delete_positive=True):
+    """選択オブジェクトをオブジェクト空間の指定軸 = 0 の平面で切断し、片側のフェースを削除する
+
+    コンポーネント選択の場合はそのコンポーネントが属するオブジェクト全体を対象にする
+
+    Args:
+        axis (int): 切断する軸。0: X, 1: Y, 2: Z
+        delete_positive (bool): True なら + 側、False なら - 側のフェースを削除する
+    """
+    # 軸ごとの、その軸 = 0 の平面になる polyCut の cutPlaneRotate
+    cut_plane_rotations = {0: (0, 90, 0), 1: (90, 0, 0), 2: (0, 0, 0)}
+
+    nodes = cmds.ls(selection=True, objectsOnly=True, long=True)
+    transforms = []
+    asym_objects = []
+
+    for node in nodes:
+        if cmds.objectType(node) == 'mesh':
+            node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+
+        # 名前の末尾が _asym のオブジェクトは非対称なので片面削除を行わない
+        short_name = node.split('|')[-1]
+
+        if short_name.endswith('_asym'):
+            if short_name not in asym_objects:
+                asym_objects.append(short_name)
+
+            continue
+
+        if node not in transforms and cmds.listRelatives(node, shapes=True, type='mesh'):
+            transforms.append(node)
+
+    if asym_objects:
+        cmds.warning("_asym 付きオブジェクトの片面削除をスキップしました: %s" % ", ".join(asym_objects))
+
+    for obj in transforms:
+        cmds.polyCut(f"{obj}.f[*]", cutPlaneCenter=(0, 0, 0), cutPlaneRotate=cut_plane_rotations[axis], worldSpace=False, deleteFaces=False, extractFaces=False, constructionHistory=True)
+
+        # 切断後のフェースは平面の片側に収まるので、中心の座標で削除側を判定する
+        dag_path = om.MSelectionList().add(obj).getDagPath(0).extendToShape()
+        it_poly = om.MItMeshPolygon(dag_path)
+        delete_face_indices = []
+
+        while not it_poly.isDone():
+            coord = it_poly.center(om.MSpace.kObject)[axis]
+
+            if (delete_positive and coord > 0) or (not delete_positive and coord < 0):
+                delete_face_indices.append(it_poly.index())
+
+            it_poly.next()
+
+        if delete_face_indices:
+            cmds.delete([f"{obj}.f[{fi}]" for fi in delete_face_indices])
+
+        cmds.bakePartialHistory(obj, prePostDeformers=True)
 
 
 def export_weight(objects=None, specified_name=None):
@@ -144,6 +232,7 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
         specified_name (str, optional): ウェイトを読み込む際のファイル名。省略時はオブジェクト名。temp_mode よりも優先される. Defaults to None.
     """
     current_selections = cmds.ls(selection=True)
+    vertex_indices = {}
 
     if not objects:
         objects = cmds.ls(selection=True, flatten=True)
@@ -151,8 +240,43 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
         if not objects:
             raise(Exception("no targets"))
 
+        # 選択頂点はオブジェクトごとにまとめ、そのオブジェクトは選択頂点にだけインポートする
+        targets = []
+
+        for item in objects:
+            match = re.match(r'^(.+)\.vtx\[(\d+)\]$', item)
+
+            if match:
+                node = match.group(1)
+
+                if node not in vertex_indices:
+                    vertex_indices[node] = []
+                    targets.append(node)
+
+                vertex_indices[node].append(int(match.group(2)))
+
+            else:
+                targets.append(item)
+
+        objects = targets
+
     elif not isinstance(objects, list):
         raise(Exception())
+
+    # skinCluster を持たないメッシュは既存のウェイトが無く部分インポートできないため、全体にインポートするかを選ばせる
+    unskined_objects = [node for node in vertex_indices if not cmds.ls(cmds.listHistory(node), type="skinCluster")]
+
+    if unskined_objects:
+        import_all = "全体にインポートする"
+        cancel = "キャンセル"
+        result = cmds.confirmDialog(title="Import Weight", message="ウェイトを持たないメッシュに部分インポートを試みました", button=[import_all, cancel], cancelButton=cancel, dismissString=cancel)
+
+        if result == cancel:
+
+            return
+
+        for node in unskined_objects:
+            del vertex_indices[node]
 
     currentScene = cmds.file(q=True, sn=True)
     dir = re.sub(r'/scenes/.+$', '/weights/', currentScene, 1)
@@ -195,12 +319,23 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                 print("The following joints do not exist in the scene:")
                 print(joints_not_exist)
 
+            if obj in vertex_indices:
+                _import_weight_partial(obj, vertex_indices[obj], nu.list_diff(influence_list, joints_not_exist), dir, filename, method)
+                continue
+
             # バインド済なら一度アンバインドする
-            if unbind:
+            # 全体へのインポートを選んだ skinCluster を持たないメッシュは、バインドしないとインポート先が無い
+            if unbind or obj in unskined_objects:
                 skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
                 skincluster = skincluster_list[0] if skincluster_list else ""
                 if skincluster != "":
-                    cmds.dagPose(cmds.skinCluster(skincluster, q=True, influence=True), bp=True, restore=True)
+                    # インフルエンスが複数のメッシュのバインドポーズに属すとインフルエンスからは引けないため、skinCluster のバインドポーズを使う
+                    # バインドポーズが無い場合は今のポーズのままアンバインドする
+                    bind_poses = cmds.listConnections(skincluster + ".bindPose", type="dagPose")
+
+                    if bind_poses:
+                        cmds.dagPose(name=bind_poses[0], restore=True)
+
                     cmds.skinCluster(obj, e=True, unbind=True)
 
                 # ウェイトファイルに保存されていたインフルエンスだけで改めてバインドする
@@ -219,6 +354,68 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
             cmds.skinCluster(skincluster, e=True, forceNormalizeWeights=True)
 
     cmds.select(current_selections, replace=True)
+
+
+def _import_weight_partial(obj, vertex_indices, influences, dir, filename, method):
+    """バインド済みのオブジェクトの指定頂点にだけウェイトファイルのウェイトをインポートし、他の頂点は現在のウェイトを維持する
+
+    ファイルのインフルエンスのうち skinCluster に無いものは追加するため、インフルエンスは現在のものとファイルのものの和集合になる。
+
+    Args:
+        obj (str): 対象のオブジェクト。skinCluster を持つこと
+        vertex_indices (list[int]): インポートする頂点のインデックス
+        influences (list[str]): ウェイトファイルのインフルエンスのうちシーンに存在するもの
+        dir (str): ウェイトファイルのディレクトリ
+        filename (str): ウェイトファイル名
+        method (str): バインドメソッド
+    """
+    skincluster = cmds.ls(cmds.listHistory(obj), type="skinCluster")[0]
+
+    slist = om.MSelectionList()
+    slist.add(obj)
+    slist.add(skincluster)
+    dp_obj = slist.getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+
+    # 足りないインフルエンスを weight 0 で追加し、現在のウェイトを変えずに和集合の列順で取得できるようにする
+    current_influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
+    missing = nu.list_diff(influences, current_influences)
+
+    if missing:
+        cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+
+    all_influences = current_influences + missing
+    index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+    influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+
+    weights = list(fn_skin.getWeights(dp_obj, all_vtx_comp, influence_indices))
+
+    # deformerWeights は全頂点を書き換えるので、インポート結果から選択頂点の分だけを取り出して現在のウェイトに上書きする
+    normalize_weights = cmds.getAttr(skincluster + ".normalizeWeights")
+    cmds.setAttr(skincluster + ".normalizeWeights", 0)
+    cmds.deformerWeights(filename, im=True, method=method, deformer=skincluster, path=dir)
+    imported_weights = fn_skin.getWeights(dp_obj, all_vtx_comp, influence_indices)
+
+    count = len(all_influences)
+    file_columns = {i for i, influence in enumerate(all_influences) if influence in influences}
+
+    for vertex_index in vertex_indices:
+        base = vertex_index * count
+
+        # ファイルに無いインフルエンスのウェイトは残さない
+        row = [imported_weights[base + c] if c in file_columns else 0.0 for c in range(count)]
+        total = sum(row)
+
+        # ファイルにウェイトが無い頂点は 0 にせず現在のウェイトを維持する
+        if total > 0:
+            weights[base:base + count] = [w / total for w in row]
+
+    fn_skin.setWeights(dp_obj, all_vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
+    cmds.setAttr(skincluster + ".normalizeWeights", normalize_weights)
 
 
 def fast_export_weight(objects=None, specified_name=None):
@@ -358,7 +555,13 @@ def fast_import_weight(objects=None, specified_name=None):
         # バインド済なら一度アンバインドする
         skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
         if skincluster_list:
-            cmds.dagPose(cmds.skinCluster(skincluster_list[0], q=True, influence=True), bp=True, restore=True)
+            # インフルエンスが複数のメッシュのバインドポーズに属すとインフルエンスからは引けないため、skinCluster のバインドポーズを使う
+            # バインドポーズが無い場合は今のポーズのままアンバインドする
+            bind_poses = cmds.listConnections(skincluster_list[0] + ".bindPose", type="dagPose")
+
+            if bind_poses:
+                cmds.dagPose(name=bind_poses[0], restore=True)
+
             cmds.skinCluster(obj, e=True, unbind=True)
 
         # ウェイトファイルに保存されていたインフルエンスだけで改めてバインドする
@@ -400,10 +603,52 @@ def fast_import_weight(objects=None, specified_name=None):
     cmds.select(current_selections, replace=True)
 
 
+def _get_pose_world_matrices(pose):
+    """dagPose に記録されたメンバーごとのワールド行列を取得する
+
+    Args:
+        pose (str): dagPose ノード名
+
+    Returns:
+        dict[str, om.MMatrix]: メンバー名をキーとするワールド行列
+    """
+    matrices = {}
+
+    for i in cmds.getAttr(pose + ".members", multiIndices=True) or []:
+        members = cmds.listConnections(f"{pose}.members[{i}]", source=True, destination=False) or []
+
+        if members:
+            matrices[members[0]] = om.MMatrix(cmds.getAttr(f"{pose}.worldMatrix[{i}]"))
+
+    return matrices
+
+
+def _is_same_poses(poses):
+    """複数の dagPose で共通するメンバーのワールド行列がすべて一致するかを判定する
+
+    Args:
+        poses (list[str]): dagPose ノード名のリスト
+
+    Returns:
+        bool: 不一致のメンバーが無ければ True
+    """
+    pose_matrices = [_get_pose_world_matrices(pose) for pose in poses]
+
+    for i, matrices_a in enumerate(pose_matrices):
+        for matrices_b in pose_matrices[i + 1:]:
+            for member in matrices_a.keys() & matrices_b.keys():
+                if not matrices_a[member].isEquivalent(matrices_b[member], 1e-6):
+
+                    return False
+
+    return True
+
+
 def combine_skined_mesh(objects=None):
     """指定したオブジェクトをウェイトを維持して結合する。
 
-    バインド済みのメッシュとそうでないメッシュが混在していた場合はすべてバインド済みにした上で結合する。
+    バインド済みのメッシュが含まれる場合は、ウェイトを取得してからアンバインドして結合し、全インフルエンスでバインドし直してウェイトを復帰する。
+    バインド済みのメッシュとそうでないメッシュが混在していた場合、非バインドメッシュのウェイトは最初の skinCluster の第一インフルエンスに 100% 割り当てる。
 
     Args:
         objects (list[Mesh or Transform], optional): 結合対象のオブジェクト. Defaults to None.
@@ -434,40 +679,111 @@ def combine_skined_mesh(objects=None):
     parent_list = cmds.listRelatives(objects[-1], parent=True, fullPath=True)
     parent = parent_list[0] if parent_list else None
 
-    if not skined_meshes:
-        # すべてが静的なメッシュなら polyUnite で結合する
-        object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-        if parent:
-            cmds.parent(object, parent)
-        else:
-            cmds.parent(object, world=True)
-        cmds.bakePartialHistory(object, ppt=True)
-        cmds.rename(object, name)
+    if skined_meshes:
+        # polyUnite は渡した順に頂点を並べるため、メッシュごとのウェイトを共通のインフルエンス順で取得して連結すれば結合後のウェイトになる
+        skinclusters = {mesh: cmds.ls(cmds.listHistory(mesh), type='skinCluster')[0] for mesh in skined_meshes}
 
-    else:
-        # バインド済みメッシュが含まれる場合
-        # 全てのメッシュのインフルエンスををまとめたリストを作成
-        all_influences = []
+        # 内容の異なるバインドポーズがある場合は、ジョイントをどのバインドポーズの姿勢に戻してバインドし直すかを選ばせる
+        bind_poses = []
         for mesh in skined_meshes:
-            influences = nnskin.get_influence_order(mesh) or []
-            all_influences.extend(influences)
+            for pose in cmds.listConnections(skinclusters[mesh] + ".bindPose", type="dagPose") or []:
+                if pose not in bind_poses:
+                    bind_poses.append(pose)
 
-        all_influences = list(set(all_influences))
+        selected_pose = None
 
-        # 全てのメッシュのインフルエンス順序を統一する
+        if not _is_same_poses(bind_poses):
+            cancel = "キャンセル"
+            result = cmds.confirmDialog(title="Combine", message="複数のバインドポーズを持つメッシュを結合しようとしています。", button=bind_poses + [cancel], cancelButton=cancel, dismissString=cancel)
+
+            if result == cancel:
+
+                return
+
+            selected_pose = result
+            cmds.dagPose(name=selected_pose, restore=True)
+        first_skincluster = skinclusters[skined_meshes[0]]
+        max_influences = cmds.getAttr(first_skincluster + ".maxInfluences")
+        maintain_max_influences = cmds.getAttr(first_skincluster + ".maintainMaxInfluences")
+
+        # 先頭は最初の skinCluster のインフルエンス順にし、非バインドメッシュに割り当てる第一インフルエンスを列 0 にする
+        # バインドし直す際にバインド時の状態を復元するため、インフルエンスごとの bindPreMatrix を最初に見つかった skinCluster から取得しておく
+        all_influences = []
+        bind_pre_matrices = {}
+        for mesh in skined_meshes:
+            fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skinclusters[mesh]).getDependNode(0))
+            for dp in fn_skin.influenceObjects():
+                influence = dp.partialPathName()
+                if influence not in all_influences:
+                    all_influences.append(influence)
+                    bind_pre_matrices[influence] = cmds.getAttr(f"{skinclusters[mesh]}.bindPreMatrix[{fn_skin.indexForInfluenceObject(dp)}]")
+
+        # 和集合のうち足りないインフルエンスを追加して、すべての skinCluster から同じ列順でウェイトを取得できるようにする
+        for mesh in skined_meshes:
+            skincluster = skinclusters[mesh]
+            missing = nu.list_diff(all_influences, cmds.skinCluster(skincluster, q=True, influence=True))
+            if missing:
+                cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+
+        all_weights = []
+
         for mesh in all_meshes:
-            nnskin.set_influence_order(cmds.ls(mesh, long=True)[0], all_influences)
+            dp_mesh = om.MGlobal.getSelectionListByName(mesh).getDagPath(0)
+            vertex_count = om.MFnMesh(dp_mesh).numVertices
+            fn_comp = om.MFnSingleIndexedComponent()
+            all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+            fn_comp.setCompleteData(vertex_count)
 
-        # polyUniteSkinned で結合する
-        object, node = cmds.polyUniteSkinned(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-        nu.unlock_trs(object)
-        if parent:
-            cmds.parent(object, parent)
-        else:
-            cmds.parent(object, world=True)
-        nu.lock_trs(object)
-        cmds.bakePartialHistory(object, ppt=True)
-        cmds.rename(object, name)
+            if mesh in skinclusters:
+                fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skinclusters[mesh]).getDependNode(0))
+                index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+                influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+                all_weights.extend(fn_skin.getWeights(dp_mesh, all_vtx_comp, influence_indices))
+
+            else:
+                # 非バインドメッシュは最初の skinCluster の第一インフルエンスに 100% 割り当てる
+                row = [1.0] + [0.0] * (len(all_influences) - 1)
+                all_weights.extend(row * vertex_count)
+
+        # ウェイトは取得済みなのでアンバインドして静的なメッシュとして結合する
+        # アンバインドするとジョイントのポーズに関わらずバインド前の形状に戻る
+        for mesh in skined_meshes:
+            cmds.skinCluster(skinclusters[mesh], e=True, unbind=True)
+
+    object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
+    if parent:
+        cmds.parent(object, parent)
+    else:
+        cmds.parent(object, world=True)
+    cmds.bakePartialHistory(object, ppt=True)
+    object = cmds.rename(object, name)
+
+    if skined_meshes:
+        # 結合後のメッシュをインフルエンスの和集合でバインドし直してウェイトを復帰する
+        # 現在のポーズでバインドされるため、bindPreMatrix を元の skinCluster の値に戻してバインド時の状態にする
+        skincluster = cmds.skinCluster(all_influences, object, toSelectedBones=True, maximumInfluences=max_influences, obeyMaxInfluences=False)[0]
+        cmds.setAttr(skincluster + ".maxInfluences", max_influences)
+        cmds.setAttr(skincluster + ".maintainMaxInfluences", maintain_max_influences)
+
+        dp_object = om.MGlobal.getSelectionListByName(object).getDagPath(0)
+        dp_object.extendToShape()
+        fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skincluster).getDependNode(0))
+        index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+        influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+
+        # バインドポーズを選んだ場合はその姿勢で新たにバインドしたものとして扱い、元の bindPreMatrix には戻さない
+        if not selected_pose:
+            for influence in all_influences:
+                cmds.setAttr(f"{skincluster}.bindPreMatrix[{index_by_name[influence]}]", bind_pre_matrices[influence], type="matrix")
+
+        fn_comp = om.MFnSingleIndexedComponent()
+        all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+        fn_comp.setCompleteData(om.MFnMesh(dp_object).numVertices)
+
+        # ウェイトは正規化済みなので、Maya の正規化による誤差の修正を避けるため設定中は正規化を無効にする
+        cmds.setAttr(skincluster + ".normalizeWeights", 0)
+        fn_skin.setWeights(dp_object, all_vtx_comp, influence_indices, om.MDoubleArray(all_weights), normalize=False)
+        cmds.setAttr(skincluster + ".normalizeWeights", 1)
 
 
 def duplicate_object():
@@ -510,41 +826,51 @@ def duplicate_object():
 
 
 def duplicate_faces(extract=False):
-    # 選択コンポーネント取得
-    selection = cmds.ls(selection=True, flatten=True)
-    selected_faces = cmds.filterExpand(selection, selectionMask=34) or []
+    """選択フェースを別オブジェクトとして複製する。スキンバインド済みの場合はウェイトも複製する。
 
-    if not selected_faces:
+    選択フェースはメッシュごとにインデックスとして取得し、メッシュごとに 1 つの複製を作成する。
+
+    Args:
+        extract (bool, optional): True の場合、複製後に元メッシュから選択フェースを削除する. Defaults to False.
+    """
+    # 選択コンポーネント取得
+    face_indices_per_shape = {}
+    it = om.MItSelectionList(om.MGlobal.getActiveSelectionList(), om.MFn.kMeshPolygonComponent)
+
+    while not it.isDone():
+        dag_path, component = it.getComponent()
+        indices = om.MFnSingleIndexedComponent(component).getElements()
+        face_indices_per_shape.setdefault(dag_path.fullPathName(), set()).update(indices)
+        it.next()
+
+    if not face_indices_per_shape:
         return None
 
-    # 選択コンポーネントからオブジェクト取得
-    object = cmds.polyListComponentConversion(selected_faces[0])[0]
+    for shape, face_indices in face_indices_per_shape.items():
+        # オブジェクト複製
+        dup_transform = cmds.duplicate(shape)[0]
+        shapes2 = cmds.listRelatives(dup_transform, shapes=True, noIntermediate=True, fullPath=True) or []
+        shape2 = shapes2[0] if shapes2 else dup_transform
 
-    # オブジェクト複製
-    dup_transform = cmds.duplicate(object)[0]
-    shapes2 = cmds.listRelatives(dup_transform, shapes=True) or []
-    object2 = shapes2[0] if shapes2 else dup_transform
+        # skined ならウェイト複製
+        if nu.is_skined(shape):
+            weight_name = "duplicated_obj_weight"
+            export_weight([shape], specified_name=weight_name)
+            import_weight([shape2], method=BM_INDEX, specified_name=weight_name)
 
-    # skined ならウェイト複製
-    if nu.is_skined(object):
-        weight_name = "duplicated_obj_weight"
-        export_weight([object], specified_name=weight_name)
-        import_weight([object2], method=BM_INDEX, specified_name=weight_name)
+        # 選択コンポーネント以外削除
+        num_faces = cmds.polyEvaluate(shape2, face=True)
+        delete_faces = [f"{shape2}.f[{fi}]" for fi in range(num_faces) if fi not in face_indices]
 
-    # 選択コンポーネント以外削除
-    face_indices = [nu.get_index(f) for f in selected_faces]
-    num_faces = cmds.polyEvaluate(object2, face=True)
-    delete_faces = [f"{object2}.f[{fi}]" for fi in range(num_faces) if fi not in face_indices]
+        if delete_faces:
+            cmds.delete(delete_faces)
 
-    if delete_faces:
-        cmds.delete(delete_faces)
+        # extract True なら元オブジェクトの選択コンポーネント削除
+        if extract:
+            cmds.delete([f"{shape}.f[{fi}]" for fi in sorted(face_indices)])
 
-    # extract True なら元オブジェクトの選択コンポーネント削除
-    if extract:
-        cmds.delete(selected_faces)
-
-    cmds.bakePartialHistory(object, ppt=True)
-    cmds.bakePartialHistory(object2, ppt=True)
+        cmds.bakePartialHistory(shape, ppt=True)
+        cmds.bakePartialHistory(shape2, ppt=True)
 
 
 class NN_ToolWindow(object):
@@ -577,12 +903,12 @@ class NN_ToolWindow(object):
         with ui.column_layout():
             with ui.row_layout():
                 ui.button(label='Geo', width=ui.width(2), c=self.onMirrorFaceOp)
-                ui.button(label='X+', c=self.onMirrorFaceXPosi, dgc=self.onCutGeoXPosi, bgc=ui.color_x, annotation="L: Mirror\nM: Cut")
-                ui.button(label='X-', c=self.onMirrorFaceXNega, dgc=self.onCutGeoXNega, bgc=ui.color_x, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Y+', c=self.onMirrorFaceYPosi, dgc=self.onCutGeoYPosi, bgc=ui.color_y, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Y-', c=self.onMirrorFaceYNega, dgc=self.onCutGeoYNega, bgc=ui.color_y, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Z+', c=self.onMirrorFaceZPosi, dgc=self.onCutGeoZPosi, bgc=ui.color_z, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Z-', c=self.onMirrorFaceZNega, dgc=self.onCutGeoZNega, bgc=ui.color_z, annotation="L: Mirror\nM: Cut")
+                ui.button(label='X+', c=self.onMirrorFaceXPosi, dgc=self.onCutGeoXPosi, bgc=ui.color_x, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='X-', c=self.onMirrorFaceXNega, dgc=self.onCutGeoXNega, bgc=ui.color_x, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Y+', c=self.onMirrorFaceYPosi, dgc=self.onCutGeoYPosi, bgc=ui.color_y, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Y-', c=self.onMirrorFaceYNega, dgc=self.onCutGeoYNega, bgc=ui.color_y, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Z+', c=self.onMirrorFaceZPosi, dgc=self.onCutGeoZPosi, bgc=ui.color_z, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Z-', c=self.onMirrorFaceZNega, dgc=self.onCutGeoZNega, bgc=ui.color_z, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
                 self.eb_center_threshold = ui.eb_float(v=0.001, width=ui.width2)
 
             with ui.row_layout():
@@ -595,15 +921,15 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label='Flip')
-                ui.button(label='X', c=self.onFlipX, bgc=ui.color_x, width=ui.width2)
-                ui.button(label='Y', c=self.onFlipY, bgc=ui.color_y, width=ui.width2)
-                ui.button(label='Z', c=self.onFlipZ, bgc=ui.color_z, width=ui.width2)
+                ui.button(label='Flip X', c=self.onFlipX, bgc=ui.color_x, width=ui.width2)
+                ui.button(label='Flip Y', c=self.onFlipY, bgc=ui.color_y, width=ui.width2)
+                ui.button(label='Flip Z', c=self.onFlipZ, bgc=ui.color_z, width=ui.width2)
 
             with ui.row_layout():
                 ui.header(label='Flatten')
-                ui.button(label='X', c=self.onFlattenX, bgc=ui.color_x, width=ui.width2)
-                ui.button(label='Y', c=self.onFlattenY, bgc=ui.color_y, width=ui.width2)
-                ui.button(label='Z', c=self.onFlattenZ, bgc=ui.color_z, width=ui.width2)
+                ui.button(label='Flatten X', c=self.onFlattenX, bgc=ui.color_x, width=ui.width2)
+                ui.button(label='Flatten Y', c=self.onFlattenY, bgc=ui.color_y, width=ui.width2)
+                ui.button(label='Flatten Z', c=self.onFlattenZ, bgc=ui.color_z, width=ui.width2)
 
             ui.separator(width=separator_width)
 
@@ -676,7 +1002,6 @@ class NN_ToolWindow(object):
                 ui.header(label='bind')
                 ui.button(label='bind Op', c=self.onBindOptions, dgc=self.onBind, annotation="L: Bind Options\nM: Auto")
                 ui.button(label='unbind', c=self.onUnbind, dgc=self.onUnbindOptions, annotation="L: Unbind\nM: Options")
-                ui.button(label='unlockTRS [lock]', c=self.onUnlockTRS, dgc=self.onLockTRS, annotation="L: Unlock\nM: Lock")
 
             with ui.row_layout():
                 ui.header(label='')
@@ -733,26 +1058,56 @@ class NN_ToolWindow(object):
                 ui.button(label="GoZ", c=self.onGoZ)
 
     def onMirrorFaceXPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=0, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=0, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceXNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=0, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=0, direction=1, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceYPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=1, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=1, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceYNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=1, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=1, direction=1, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceZPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=2, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=2, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceZNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=2, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=2, direction=1, cut=False, center_tolerance=center_threshold)
 
@@ -1255,14 +1610,6 @@ class NN_ToolWindow(object):
 
     def onUnbindOptions(self, *args):
         mel.eval('DetachSkinOptions')
-
-    def onUnlockTRS(self, *args):
-        for obj in cmds.ls(selection=True, flatten=True, type="transform"):
-            nu.unlock_trs(obj)
-
-    def onLockTRS(self, *args):
-        for obj in cmds.ls(selection=True, flatten=True, type="transform"):
-            nu.lock_trs(obj)
 
     def onResetPose(self, *args):
         """バインドポーズに保存されたTRSのうち、現在選択中のジョイントとその子孫のみ現在の TRS でバインドポーズを上書きする"""
