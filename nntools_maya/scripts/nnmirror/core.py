@@ -510,41 +510,51 @@ def duplicate_object():
 
 
 def duplicate_faces(extract=False):
-    # 選択コンポーネント取得
-    selection = cmds.ls(selection=True, flatten=True)
-    selected_faces = cmds.filterExpand(selection, selectionMask=34) or []
+    """選択フェースを別オブジェクトとして複製する。スキンバインド済みの場合はウェイトも複製する。
 
-    if not selected_faces:
+    選択フェースはメッシュごとにインデックスとして取得し、メッシュごとに 1 つの複製を作成する。
+
+    Args:
+        extract (bool, optional): True の場合、複製後に元メッシュから選択フェースを削除する. Defaults to False.
+    """
+    # 選択コンポーネント取得
+    face_indices_per_shape = {}
+    it = om.MItSelectionList(om.MGlobal.getActiveSelectionList(), om.MFn.kMeshPolygonComponent)
+
+    while not it.isDone():
+        dag_path, component = it.getComponent()
+        indices = om.MFnSingleIndexedComponent(component).getElements()
+        face_indices_per_shape.setdefault(dag_path.fullPathName(), set()).update(indices)
+        it.next()
+
+    if not face_indices_per_shape:
         return None
 
-    # 選択コンポーネントからオブジェクト取得
-    object = cmds.polyListComponentConversion(selected_faces[0])[0]
+    for shape, face_indices in face_indices_per_shape.items():
+        # オブジェクト複製
+        dup_transform = cmds.duplicate(shape)[0]
+        shapes2 = cmds.listRelatives(dup_transform, shapes=True, noIntermediate=True, fullPath=True) or []
+        shape2 = shapes2[0] if shapes2 else dup_transform
 
-    # オブジェクト複製
-    dup_transform = cmds.duplicate(object)[0]
-    shapes2 = cmds.listRelatives(dup_transform, shapes=True) or []
-    object2 = shapes2[0] if shapes2 else dup_transform
+        # skined ならウェイト複製
+        if nu.is_skined(shape):
+            weight_name = "duplicated_obj_weight"
+            export_weight([shape], specified_name=weight_name)
+            import_weight([shape2], method=BM_INDEX, specified_name=weight_name)
 
-    # skined ならウェイト複製
-    if nu.is_skined(object):
-        weight_name = "duplicated_obj_weight"
-        export_weight([object], specified_name=weight_name)
-        import_weight([object2], method=BM_INDEX, specified_name=weight_name)
+        # 選択コンポーネント以外削除
+        num_faces = cmds.polyEvaluate(shape2, face=True)
+        delete_faces = [f"{shape2}.f[{fi}]" for fi in range(num_faces) if fi not in face_indices]
 
-    # 選択コンポーネント以外削除
-    face_indices = [nu.get_index(f) for f in selected_faces]
-    num_faces = cmds.polyEvaluate(object2, face=True)
-    delete_faces = [f"{object2}.f[{fi}]" for fi in range(num_faces) if fi not in face_indices]
+        if delete_faces:
+            cmds.delete(delete_faces)
 
-    if delete_faces:
-        cmds.delete(delete_faces)
+        # extract True なら元オブジェクトの選択コンポーネント削除
+        if extract:
+            cmds.delete([f"{shape}.f[{fi}]" for fi in sorted(face_indices)])
 
-    # extract True なら元オブジェクトの選択コンポーネント削除
-    if extract:
-        cmds.delete(selected_faces)
-
-    cmds.bakePartialHistory(object, ppt=True)
-    cmds.bakePartialHistory(object2, ppt=True)
+        cmds.bakePartialHistory(shape, ppt=True)
+        cmds.bakePartialHistory(shape2, ppt=True)
 
 
 class NN_ToolWindow(object):
