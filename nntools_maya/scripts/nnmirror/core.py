@@ -94,6 +94,63 @@ def mirror_objects(objects=None, axis=0, direction=1, cut=False, center_toleranc
         cmds.polyMirrorFace(objects, cutMesh=1, axis=axis, axisDirection=direction, mergeMode=merge_mode, mergeThresholdType=1, mergeThreshold=0.01, mirrorAxis=1, mirrorPosition=0, smoothingAngle=180, flipUVs=0, ch=1)
 
 
+def cut_half(axis=0, delete_positive=True):
+    """選択オブジェクトをオブジェクト空間の指定軸 = 0 の平面で切断し、片側のフェースを削除する
+
+    コンポーネント選択の場合はそのコンポーネントが属するオブジェクト全体を対象にする
+
+    Args:
+        axis (int): 切断する軸。0: X, 1: Y, 2: Z
+        delete_positive (bool): True なら + 側、False なら - 側のフェースを削除する
+    """
+    # 軸ごとの、その軸 = 0 の平面になる polyCut の cutPlaneRotate
+    cut_plane_rotations = {0: (0, 90, 0), 1: (90, 0, 0), 2: (0, 0, 0)}
+
+    nodes = cmds.ls(selection=True, objectsOnly=True, long=True)
+    transforms = []
+    asym_objects = []
+
+    for node in nodes:
+        if cmds.objectType(node) == 'mesh':
+            node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+
+        # 名前の末尾が _asym のオブジェクトは非対称なので片面削除を行わない
+        short_name = node.split('|')[-1]
+
+        if short_name.endswith('_asym'):
+            if short_name not in asym_objects:
+                asym_objects.append(short_name)
+
+            continue
+
+        if node not in transforms and cmds.listRelatives(node, shapes=True, type='mesh'):
+            transforms.append(node)
+
+    if asym_objects:
+        cmds.warning("_asym 付きオブジェクトの片面削除をスキップしました: %s" % ", ".join(asym_objects))
+
+    for obj in transforms:
+        cmds.polyCut(f"{obj}.f[*]", cutPlaneCenter=(0, 0, 0), cutPlaneRotate=cut_plane_rotations[axis], worldSpace=False, deleteFaces=False, extractFaces=False, constructionHistory=True)
+
+        # 切断後のフェースは平面の片側に収まるので、中心の座標で削除側を判定する
+        dag_path = om.MSelectionList().add(obj).getDagPath(0).extendToShape()
+        it_poly = om.MItMeshPolygon(dag_path)
+        delete_face_indices = []
+
+        while not it_poly.isDone():
+            coord = it_poly.center(om.MSpace.kObject)[axis]
+
+            if (delete_positive and coord > 0) or (not delete_positive and coord < 0):
+                delete_face_indices.append(it_poly.index())
+
+            it_poly.next()
+
+        if delete_face_indices:
+            cmds.delete([f"{obj}.f[{fi}]" for fi in delete_face_indices])
+
+        cmds.bakePartialHistory(obj, prePostDeformers=True)
+
+
 def export_weight(objects=None, specified_name=None):
     """ウェイトをXMLでエクスポートする
 
@@ -731,12 +788,12 @@ class NN_ToolWindow(object):
         with ui.column_layout():
             with ui.row_layout():
                 ui.button(label='Geo', width=ui.width(2), c=self.onMirrorFaceOp)
-                ui.button(label='X+', c=self.onMirrorFaceXPosi, dgc=self.onCutGeoXPosi, bgc=ui.color_x, annotation="L: Mirror\nM: Cut")
-                ui.button(label='X-', c=self.onMirrorFaceXNega, dgc=self.onCutGeoXNega, bgc=ui.color_x, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Y+', c=self.onMirrorFaceYPosi, dgc=self.onCutGeoYPosi, bgc=ui.color_y, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Y-', c=self.onMirrorFaceYNega, dgc=self.onCutGeoYNega, bgc=ui.color_y, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Z+', c=self.onMirrorFaceZPosi, dgc=self.onCutGeoZPosi, bgc=ui.color_z, annotation="L: Mirror\nM: Cut")
-                ui.button(label='Z-', c=self.onMirrorFaceZNega, dgc=self.onCutGeoZNega, bgc=ui.color_z, annotation="L: Mirror\nM: Cut")
+                ui.button(label='X+', c=self.onMirrorFaceXPosi, dgc=self.onCutGeoXPosi, bgc=ui.color_x, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='X-', c=self.onMirrorFaceXNega, dgc=self.onCutGeoXNega, bgc=ui.color_x, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Y+', c=self.onMirrorFaceYPosi, dgc=self.onCutGeoYPosi, bgc=ui.color_y, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Y-', c=self.onMirrorFaceYNega, dgc=self.onCutGeoYNega, bgc=ui.color_y, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Z+', c=self.onMirrorFaceZPosi, dgc=self.onCutGeoZPosi, bgc=ui.color_z, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
+                ui.button(label='Z-', c=self.onMirrorFaceZNega, dgc=self.onCutGeoZNega, bgc=ui.color_z, annotation="L: Mirror\nM: Cut\nCtrl + L: 片面削除")
                 self.eb_center_threshold = ui.eb_float(v=0.001, width=ui.width2)
 
             with ui.row_layout():
@@ -886,26 +943,56 @@ class NN_ToolWindow(object):
                 ui.button(label="GoZ", c=self.onGoZ)
 
     def onMirrorFaceXPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=0, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=0, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceXNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=0, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=0, direction=1, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceYPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=1, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=1, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceYNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=1, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=1, direction=1, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceZPosi(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=2, delete_positive=True)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=2, direction=0, cut=False, center_tolerance=center_threshold)
 
     def onMirrorFaceZNega(self, *args):
+        if ui.is_ctrl():
+            cut_half(axis=2, delete_positive=False)
+
+            return
+
         center_threshold = ui.get_value(self.eb_center_threshold)
         mirror_objects(axis=2, direction=1, cut=False, center_tolerance=center_threshold)
 
