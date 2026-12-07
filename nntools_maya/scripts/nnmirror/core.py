@@ -13,7 +13,6 @@ import nnutil.core as nu
 import nnutil.misc as nm
 import nnutil.display as nd
 import nnutil.ui as ui
-import nnskin.core as nnskin
 
 import plugin_util.snapshotState as ss
 
@@ -400,10 +399,52 @@ def fast_import_weight(objects=None, specified_name=None):
     cmds.select(current_selections, replace=True)
 
 
+def _get_pose_world_matrices(pose):
+    """dagPose に記録されたメンバーごとのワールド行列を取得する
+
+    Args:
+        pose (str): dagPose ノード名
+
+    Returns:
+        dict[str, om.MMatrix]: メンバー名をキーとするワールド行列
+    """
+    matrices = {}
+
+    for i in cmds.getAttr(pose + ".members", multiIndices=True) or []:
+        members = cmds.listConnections(f"{pose}.members[{i}]", source=True, destination=False) or []
+
+        if members:
+            matrices[members[0]] = om.MMatrix(cmds.getAttr(f"{pose}.worldMatrix[{i}]"))
+
+    return matrices
+
+
+def _is_same_poses(poses):
+    """複数の dagPose で共通するメンバーのワールド行列がすべて一致するかを判定する
+
+    Args:
+        poses (list[str]): dagPose ノード名のリスト
+
+    Returns:
+        bool: 不一致のメンバーが無ければ True
+    """
+    pose_matrices = [_get_pose_world_matrices(pose) for pose in poses]
+
+    for i, matrices_a in enumerate(pose_matrices):
+        for matrices_b in pose_matrices[i + 1:]:
+            for member in matrices_a.keys() & matrices_b.keys():
+                if not matrices_a[member].isEquivalent(matrices_b[member], 1e-6):
+
+                    return False
+
+    return True
+
+
 def combine_skined_mesh(objects=None):
     """指定したオブジェクトをウェイトを維持して結合する。
 
-    バインド済みのメッシュとそうでないメッシュが混在していた場合はすべてバインド済みにした上で結合する。
+    バインド済みのメッシュが含まれる場合は、ウェイトを取得してからアンバインドして結合し、全インフルエンスでバインドし直してウェイトを復帰する。
+    バインド済みのメッシュとそうでないメッシュが混在していた場合、非バインドメッシュのウェイトは最初の skinCluster の第一インフルエンスに 100% 割り当てる。
 
     Args:
         objects (list[Mesh or Transform], optional): 結合対象のオブジェクト. Defaults to None.
@@ -434,40 +475,111 @@ def combine_skined_mesh(objects=None):
     parent_list = cmds.listRelatives(objects[-1], parent=True, fullPath=True)
     parent = parent_list[0] if parent_list else None
 
-    if not skined_meshes:
-        # すべてが静的なメッシュなら polyUnite で結合する
-        object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-        if parent:
-            cmds.parent(object, parent)
-        else:
-            cmds.parent(object, world=True)
-        cmds.bakePartialHistory(object, ppt=True)
-        cmds.rename(object, name)
+    if skined_meshes:
+        # polyUnite は渡した順に頂点を並べるため、メッシュごとのウェイトを共通のインフルエンス順で取得して連結すれば結合後のウェイトになる
+        skinclusters = {mesh: cmds.ls(cmds.listHistory(mesh), type='skinCluster')[0] for mesh in skined_meshes}
 
-    else:
-        # バインド済みメッシュが含まれる場合
-        # 全てのメッシュのインフルエンスををまとめたリストを作成
-        all_influences = []
+        # 内容の異なるバインドポーズがある場合は、ジョイントをどのバインドポーズの姿勢に戻してバインドし直すかを選ばせる
+        bind_poses = []
         for mesh in skined_meshes:
-            influences = nnskin.get_influence_order(mesh) or []
-            all_influences.extend(influences)
+            for pose in cmds.listConnections(skinclusters[mesh] + ".bindPose", type="dagPose") or []:
+                if pose not in bind_poses:
+                    bind_poses.append(pose)
 
-        all_influences = list(set(all_influences))
+        selected_pose = None
 
-        # 全てのメッシュのインフルエンス順序を統一する
+        if not _is_same_poses(bind_poses):
+            cancel = "キャンセル"
+            result = cmds.confirmDialog(title="Combine", message="複数のバインドポーズを持つメッシュを結合しようとしています。", button=bind_poses + [cancel], cancelButton=cancel, dismissString=cancel)
+
+            if result == cancel:
+
+                return
+
+            selected_pose = result
+            cmds.dagPose(name=selected_pose, restore=True)
+        first_skincluster = skinclusters[skined_meshes[0]]
+        max_influences = cmds.getAttr(first_skincluster + ".maxInfluences")
+        maintain_max_influences = cmds.getAttr(first_skincluster + ".maintainMaxInfluences")
+
+        # 先頭は最初の skinCluster のインフルエンス順にし、非バインドメッシュに割り当てる第一インフルエンスを列 0 にする
+        # バインドし直す際にバインド時の状態を復元するため、インフルエンスごとの bindPreMatrix を最初に見つかった skinCluster から取得しておく
+        all_influences = []
+        bind_pre_matrices = {}
+        for mesh in skined_meshes:
+            fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skinclusters[mesh]).getDependNode(0))
+            for dp in fn_skin.influenceObjects():
+                influence = dp.partialPathName()
+                if influence not in all_influences:
+                    all_influences.append(influence)
+                    bind_pre_matrices[influence] = cmds.getAttr(f"{skinclusters[mesh]}.bindPreMatrix[{fn_skin.indexForInfluenceObject(dp)}]")
+
+        # 和集合のうち足りないインフルエンスを追加して、すべての skinCluster から同じ列順でウェイトを取得できるようにする
+        for mesh in skined_meshes:
+            skincluster = skinclusters[mesh]
+            missing = nu.list_diff(all_influences, cmds.skinCluster(skincluster, q=True, influence=True))
+            if missing:
+                cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+
+        all_weights = []
+
         for mesh in all_meshes:
-            nnskin.set_influence_order(cmds.ls(mesh, long=True)[0], all_influences)
+            dp_mesh = om.MGlobal.getSelectionListByName(mesh).getDagPath(0)
+            vertex_count = om.MFnMesh(dp_mesh).numVertices
+            fn_comp = om.MFnSingleIndexedComponent()
+            all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+            fn_comp.setCompleteData(vertex_count)
 
-        # polyUniteSkinned で結合する
-        object, node = cmds.polyUniteSkinned(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-        nu.unlock_trs(object)
-        if parent:
-            cmds.parent(object, parent)
-        else:
-            cmds.parent(object, world=True)
-        nu.lock_trs(object)
-        cmds.bakePartialHistory(object, ppt=True)
-        cmds.rename(object, name)
+            if mesh in skinclusters:
+                fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skinclusters[mesh]).getDependNode(0))
+                index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+                influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+                all_weights.extend(fn_skin.getWeights(dp_mesh, all_vtx_comp, influence_indices))
+
+            else:
+                # 非バインドメッシュは最初の skinCluster の第一インフルエンスに 100% 割り当てる
+                row = [1.0] + [0.0] * (len(all_influences) - 1)
+                all_weights.extend(row * vertex_count)
+
+        # ウェイトは取得済みなのでアンバインドして静的なメッシュとして結合する
+        # アンバインドするとジョイントのポーズに関わらずバインド前の形状に戻る
+        for mesh in skined_meshes:
+            cmds.skinCluster(skinclusters[mesh], e=True, unbind=True)
+
+    object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
+    if parent:
+        cmds.parent(object, parent)
+    else:
+        cmds.parent(object, world=True)
+    cmds.bakePartialHistory(object, ppt=True)
+    object = cmds.rename(object, name)
+
+    if skined_meshes:
+        # 結合後のメッシュをインフルエンスの和集合でバインドし直してウェイトを復帰する
+        # 現在のポーズでバインドされるため、bindPreMatrix を元の skinCluster の値に戻してバインド時の状態にする
+        skincluster = cmds.skinCluster(all_influences, object, toSelectedBones=True, maximumInfluences=max_influences, obeyMaxInfluences=False)[0]
+        cmds.setAttr(skincluster + ".maxInfluences", max_influences)
+        cmds.setAttr(skincluster + ".maintainMaxInfluences", maintain_max_influences)
+
+        dp_object = om.MGlobal.getSelectionListByName(object).getDagPath(0)
+        dp_object.extendToShape()
+        fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skincluster).getDependNode(0))
+        index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+        influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+
+        # バインドポーズを選んだ場合はその姿勢で新たにバインドしたものとして扱い、元の bindPreMatrix には戻さない
+        if not selected_pose:
+            for influence in all_influences:
+                cmds.setAttr(f"{skincluster}.bindPreMatrix[{index_by_name[influence]}]", bind_pre_matrices[influence], type="matrix")
+
+        fn_comp = om.MFnSingleIndexedComponent()
+        all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+        fn_comp.setCompleteData(om.MFnMesh(dp_object).numVertices)
+
+        # ウェイトは正規化済みなので、Maya の正規化による誤差の修正を避けるため設定中は正規化を無効にする
+        cmds.setAttr(skincluster + ".normalizeWeights", 0)
+        fn_skin.setWeights(dp_object, all_vtx_comp, influence_indices, om.MDoubleArray(all_weights), normalize=False)
+        cmds.setAttr(skincluster + ".normalizeWeights", 1)
 
 
 def duplicate_object():
