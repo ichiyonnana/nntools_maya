@@ -3,6 +3,9 @@ import re
 import os
 import sys
 import traceback
+import shutil
+import tempfile
+from xml.etree import ElementTree
 
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
@@ -222,16 +225,346 @@ BM_BARYCENTRIC = "barycentric"
 BM_BILINEAR = "bilinear"
 BM_OVER = "over"
 
+# インフルエンス読み替えダイアログの結果
+REMAP_OK = "ok"
+REMAP_SKIP = "skip"
+REMAP_ABORT = "abort"
 
-def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=True):
-    """ウェイトをXMLからインポートする
+# 読み替え先として不足ジョイントをシーンに作成することを示す選択肢
+REMAP_ADD_TO_SCENE = "(シーンに追加する)"
+
+# 読み替えで作成した不足ジョイントを入れるルートのグループ名
+MISSING_INFLUENCES_GROUP = "missing_influences"
+
+
+def _strip_namespace(path):
+    """DAG パスの各階層の名前からネームスペースを除去する
 
     Args:
-        objects (Transform or Mesh, optional): 対象のオブジェクト。省略時は選択オブジェクトを使用する. Defaults to None.
-        method (str, optional): バインドメソッド. Defaults to BM_BILINEAR.
-        specified_name (str, optional): ウェイトを読み込む際のファイル名。省略時はオブジェクト名。temp_mode よりも優先される. Defaults to None.
+        path (str): ノード名または DAG パス
+
+    Returns:
+        str: ネームスペースを除去した名前またはパス
     """
-    current_selections = cmds.ls(selection=True)
+    return "|".join(name.rpartition(":")[2] for name in path.split("|"))
+
+
+def _partial_path_name(path):
+    """DAG ノードを一意に特定できる最短のパスを取得する
+
+    Args:
+        path (str): DAG ノードのパス
+
+    Returns:
+        str: パーシャルパス
+    """
+    return om.MSelectionList().add(path).getDagPath(0).partialPathName()
+
+
+def _find_influence_candidates(name, joints):
+    """ウェイトファイルのインフルエンス名に対応するシーンのジョイントの候補を探す
+
+    ネームスペースを除去したパス、同一ネームスペース内のショートネーム、ネームスペースを除去したショートネームの順に比較し、
+    最初に一致するものがあった比較方法の候補を返す。
+
+    Args:
+        name (str): ウェイトファイル内のインフルエンス名
+        joints (list[str]): シーンのジョイントのフルパス
+
+    Returns:
+        tuple[list[str], str]: 候補のジョイントのフルパスと、一致した比較方法の説明。一致するものが無ければ空のリストと空文字列
+    """
+    stripped_path = _strip_namespace(name)
+    short_name = name.split("|")[-1]
+    stripped_short_name = stripped_path.split("|")[-1]
+
+    comparisons = [
+        ("ネームスペースを除去して一致", lambda joint: _strip_namespace(joint).endswith("|" + stripped_path)),
+        ("ショートネームで一致", lambda joint: joint.split("|")[-1] == short_name),
+        ("ネームスペースを除去したショートネームで一致", lambda joint: _strip_namespace(joint.split("|")[-1]) == stripped_short_name),
+    ]
+
+    for description, comparison in comparisons:
+        candidates = [joint for joint in joints if comparison(joint)]
+
+        if candidates:
+
+            return candidates, description
+
+    return [], ""
+
+
+def _create_missing_joint(name):
+    """読み替え先の無いインフルエンスのジョイントを、ルートのグループの中に原点で作成する
+
+    ジョイント名はインフルエンス名からパスとネームスペースを除去したもの。
+
+    Args:
+        name (str): ウェイトファイル内のインフルエンス名
+
+    Returns:
+        str: 作成したジョイントのフルパス
+    """
+    group = "|" + MISSING_INFLUENCES_GROUP
+
+    if not cmds.objExists(group):
+        group = cmds.ls(cmds.group(empty=True, name=MISSING_INFLUENCES_GROUP, world=True), long=True)[0]
+
+    joint = cmds.createNode("joint", name=_strip_namespace(name).split("|")[-1], parent=group)
+
+    return cmds.ls(joint, long=True)[0]
+
+
+def _show_remap_dialog(title, rows, joints):
+    """完全一致しないインフルエンスの読み替え先をユーザーに選ばせるダイアログを表示する
+
+    候補がある行は候補と「シーンに追加する」から、候補が無い行はシーンの全ジョイントと「シーンに追加する」から選ぶ。
+
+    Args:
+        title (str): ダイアログのタイトル
+        rows (list[tuple[tuple[str, int], str, list[str]]]): インフルエンスのキー、行に表示する名前、候補のジョイントのフルパスの組
+        joints (list[str]): シーンのジョイントのフルパス
+
+    Returns:
+        tuple[str, dict[tuple[str, int], str]]: ダイアログの結果 (REMAP_OK / REMAP_SKIP / REMAP_ABORT) と、インフルエンスのキーから読み替え先のジョイントのフルパスまたは REMAP_ADD_TO_SCENE への対応
+    """
+    partial_names = {joint: _partial_path_name(joint) for joint in joints}
+    menus = []
+    selections = {}
+
+    def on_ok(*args):
+        for key, menu, path_by_label in menus:
+            selections[key] = path_by_label[cmds.optionMenu(menu, q=True, value=True)]
+
+        cmds.layoutDialog(dismiss=REMAP_OK)
+
+    def build():
+        form = cmds.setParent(q=True)
+        column = cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
+        cmds.text(label="完全一致するインフルエンスが無いため、読み替え先のジョイントを選んで下さい", align="left")
+        cmds.scrollLayout(height=min(400, 30 * len(rows) + 10), childResizable=True)
+        cmds.rowColumnLayout(numberOfColumns=2, columnSpacing=[(2, 10)], rowSpacing=[(1, 5)])
+
+        for key, label, candidates in rows:
+            cmds.text(label=label, align="left")
+            menu = cmds.optionMenu()
+
+            if candidates:
+                items = candidates + [REMAP_ADD_TO_SCENE]
+            else:
+                items = [REMAP_ADD_TO_SCENE] + joints
+
+            path_by_label = {}
+
+            for item in items:
+                item_label = partial_names.get(item, item)
+                path_by_label[item_label] = item
+                cmds.menuItem(label=item_label)
+
+            menus.append((key, menu, path_by_label))
+
+        cmds.setParent(column)
+        cmds.rowLayout(numberOfColumns=3)
+        cmds.button(label="OK", command=on_ok)
+        cmds.button(label="このオブジェクトをスキップ", command=lambda *_: cmds.layoutDialog(dismiss=REMAP_SKIP))
+        cmds.button(label="インポートを中止", command=lambda *_: cmds.layoutDialog(dismiss=REMAP_ABORT))
+        cmds.formLayout(form, edit=True, attachForm=[(column, side, 5) for side in ("top", "left", "right", "bottom")])
+
+    result = cmds.layoutDialog(ui=build, title=title)
+
+    # ウィンドウを閉じて終了した場合は中止として扱う
+    if result not in (REMAP_OK, REMAP_SKIP):
+
+        return REMAP_ABORT, {}
+
+    return result, selections
+
+
+def _resolve_influences(influences, cache, title):
+    """ウェイトファイルのインフルエンス名をシーンのジョイントへ読み替える
+
+    名前が完全一致するノードがあればそれを使う。完全一致しないものは候補が 1 つならそのジョイントに読み替えてメッセージを表示し、
+    候補が複数あるか一致するものが無ければダイアログで読み替え先を選ばせる。
+    ファイル内に同じ名前が複数ある場合は元は同じ名前の別のジョイントなので、完全一致や候補が 1 つでも自動では読み替えず、ダイアログで個別に選ばせる。
+    「シーンに追加する」が選ばれたものはジョイントを作成して読み替え先にする。
+    読み替え先は (名前, 同じ名前の中での出現順) をキーとして cache に記録し、同じキーは再度問い合わせない。
+
+    Args:
+        influences (list[str]): ウェイトファイル内のインフルエンス名 (ファイルの順)
+        cache (dict[tuple[str, int], str]): インフルエンスのキーから読み替え先のノードのフルパスへの対応。この関数で追記する
+        title (str): ダイアログのタイトル
+
+    Returns:
+        tuple[str, list[str]]: ダイアログの結果 (REMAP_OK / REMAP_SKIP / REMAP_ABORT) と、influences の各要素の読み替え先のノードのフルパス (influences と同じ順)
+    """
+    joints = cmds.ls(type="joint", long=True) or []
+    keys = []
+    occurrences = {}
+
+    for name in influences:
+        keys.append((name, occurrences.get(name, 0)))
+        occurrences[name] = occurrences.get(name, 0) + 1
+
+    rows = []
+    auto_remapped = []
+
+    for key in keys:
+        if key in cache:
+            continue
+
+        name, index = key
+        duplicated = occurrences[name] > 1
+        nodes = cmds.ls(name, long=True) or []
+
+        if len(nodes) == 1 and not duplicated:
+            cache[key] = nodes[0]
+            continue
+
+        candidates, description = _find_influence_candidates(name, joints)
+
+        if len(candidates) == 1 and not duplicated:
+            cache[key] = candidates[0]
+            auto_remapped.append((key, description))
+        else:
+            label = f"{name} ({index + 1}/{occurrences[name]})" if duplicated else name
+            rows.append((key, label, candidates))
+
+    if rows:
+        result, selections = _show_remap_dialog(title, rows, joints)
+
+        if result != REMAP_OK:
+
+            return result, []
+
+        for key, selection in selections.items():
+            if selection == REMAP_ADD_TO_SCENE:
+                selection = _create_missing_joint(key[0])
+
+            cache[key] = selection
+
+    for key, description in auto_remapped:
+        om.MGlobal.displayInfo(f"{key[0]} -> {_partial_path_name(cache[key])} ({description})")
+
+    if auto_remapped:
+        om.MGlobal.displayInfo(f"{title}: {len(auto_remapped)} 件のインフルエンスを候補が 1 つだけのジョイントに読み替えました")
+
+    return REMAP_OK, [cache[key] for key in keys]
+
+
+def _rename_to_unique_names(paths):
+    """ノードを UUID を付けた一意な名前に一時的にリネームする
+
+    スクリプトが途中で止まっても元の名前が分かるよう、元の名前の後ろに UUID を付ける。
+    親子関係にあるノードはリネームでフルパスが変わるため、ノードは UUID で引く。
+
+    Args:
+        paths (list[str]): リネームするノードのフルパス
+
+    Returns:
+        dict[str, tuple[str, str, str]]: 元のフルパスから、UUID・元の名前・リネーム後の名前の組への対応
+    """
+    uuids = {path: cmds.ls(path, uuid=True)[0] for path in paths}
+    renamed = {}
+
+    for path, uuid in uuids.items():
+        name = path.split("|")[-1]
+        unique_name = f"{name}__{uuid.replace('-', '_')}"
+        cmds.rename(cmds.ls(uuid, long=True)[0], unique_name)
+        renamed[path] = (uuid, name, unique_name)
+
+    return renamed
+
+
+def _restore_names(renamed):
+    """_rename_to_unique_names でリネームしたノードを元の名前に戻す
+
+    Args:
+        renamed (dict[str, tuple[str, str, str]]): _rename_to_unique_names の返り値
+    """
+    for uuid, name, _ in renamed.values():
+        cmds.rename(cmds.ls(uuid, long=True)[0], name)
+
+
+def _write_remapped_weight_file(src_path, dst_path, sources):
+    """XML ウェイトファイルのインフルエンス名を読み替えて書き出す
+
+    同じインフルエンスへ読み替えた複数の weights 要素は、頂点ごとの値を合算して 1 つにまとめる。
+
+    Args:
+        src_path (str): 読み込む XML ウェイトファイルのパス
+        dst_path (str): 書き出すファイルのパス
+        sources (list[str]): weights 要素ごとの読み替え先の名前 (ファイルの順)
+    """
+    tree = ElementTree.parse(src_path)
+    root = tree.getroot()
+    merged_weights = {}
+
+    for weights, source in zip(root.findall("weights"), sources):
+        weights.set("source", source)
+
+        if source not in merged_weights:
+            merged_weights[source] = weights
+            continue
+
+        # ファイルに書かれていない頂点の値はその要素の defaultValue
+        base = merged_weights[source]
+        base_default = float(base.get("defaultValue"))
+        default = float(weights.get("defaultValue"))
+        base_values = {int(point.get("index")): float(point.get("value")) for point in base.findall("point")}
+        values = {int(point.get("index")): float(point.get("value")) for point in weights.findall("point")}
+
+        for point in base.findall("point"):
+            base.remove(point)
+
+        indices = sorted(set(base_values) | set(values))
+
+        for index in indices:
+            value = base_values.get(index, base_default) + values.get(index, default)
+            ElementTree.SubElement(base, "point", {"index": str(index), "value": f"{value:.6f}"})
+
+        base.set("defaultValue", f"{base_default + default:.6f}")
+        base.set("size", str(len(indices)))
+        base.set("max", str(indices[-1] if indices else 0))
+        root.remove(weights)
+
+    tree.write(dst_path, encoding="UTF-8", xml_declaration=True)
+
+
+def _merge_weight_columns(values, targets, merged_influences):
+    """インフルエンスごとのウェイトの列を読み替え先のインフルエンスの列に合算する
+
+    Args:
+        values (list[float]): 頂点ごとにファイルのインフルエンスの順で並んだウェイト
+        targets (list[str]): values の列ごとの読み替え先の名前
+        merged_influences (list[str]): 合算後の列に対応する読み替え先の名前
+
+    Returns:
+        om.MDoubleArray: 頂点ごとに merged_influences の順で並んだウェイト
+    """
+    count = len(targets)
+    merged_count = len(merged_influences)
+    merged_columns = [merged_influences.index(target) for target in targets]
+    merged = [0.0] * (len(values) // count * merged_count)
+
+    for base, merged_base in zip(range(0, len(values), count), range(0, len(merged), merged_count)):
+        for column, merged_column in enumerate(merged_columns):
+            merged[merged_base + merged_column] += values[base + column]
+
+    return om.MDoubleArray(merged)
+
+
+def _get_import_targets(objects):
+    """インポート対象のオブジェクトと、部分インポートするオブジェクトごとの頂点を取得する
+
+    objects を省略した場合は選択を使う。選択頂点はオブジェクトごとにまとめ、そのオブジェクトは選択頂点にだけインポートする。
+    skinCluster を持たないメッシュは既存のウェイトが無く部分インポートできないため、全体にインポートするかを選ばせる。
+
+    Args:
+        objects (list[str] or None): 対象のオブジェクト。None なら選択を使用する
+
+    Returns:
+        tuple[list[str], dict[str, list[int]], list[str]] or None: 対象のオブジェクト、部分インポートするオブジェクトから頂点インデックスへの対応、全体にインポートすることにした skinCluster を持たないメッシュ。キャンセルされた場合は None
+    """
     vertex_indices = {}
 
     if not objects:
@@ -273,13 +606,41 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
 
         if result == cancel:
 
-            return
+            return None
 
         for node in unskined_objects:
             del vertex_indices[node]
 
+    return objects, vertex_indices, unskined_objects
+
+
+def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=True, remap=False):
+    """ウェイトをXMLからインポートする
+
+    Args:
+        objects (Transform or Mesh, optional): 対象のオブジェクト。省略時は選択オブジェクトを使用する. Defaults to None.
+        method (str, optional): バインドメソッド. Defaults to BM_BILINEAR.
+        specified_name (str, optional): ウェイトを読み込む際のファイル名。省略時はオブジェクト名。temp_mode よりも優先される. Defaults to None.
+        remap (bool, optional): True なら名前が完全一致しないインフルエンスをダイアログで選んだジョイントへ読み替える. Defaults to False.
+    """
+    current_selections = cmds.ls(selection=True)
+    import_targets = _get_import_targets(objects)
+
+    if import_targets is None:
+
+        return
+
+    objects, vertex_indices, unskined_objects = import_targets
+
     currentScene = cmds.file(q=True, sn=True)
     dir = re.sub(r'/scenes/.+$', '/weights/', currentScene, 1)
+
+    # 読み替え時はインフルエンス名を書き換えたウェイトファイルを一時ディレクトリに作ってインポートする
+    import_dir = dir
+    remap_cache = {}
+
+    if remap:
+        import_dir = tempfile.mkdtemp().replace("\\", "/") + "/"
 
     for obj in objects:
         # meshでなければskip
@@ -309,6 +670,23 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
             if len(influence_list) == 0:
                 continue
 
+            renamed = {}
+
+            if remap:
+                result, targets = _resolve_influences(influence_list, remap_cache, f"Import Weight: {filename}")
+
+                if result == REMAP_ABORT:
+                    break
+
+                if result == REMAP_SKIP:
+                    continue
+
+                # deformerWeights は一意な短い名前でしかインフルエンスを照合できないため、インポートの間だけ読み替え先を一意な名前にする
+                renamed = _rename_to_unique_names(list(dict.fromkeys(targets)))
+                sources = [renamed[target][2] for target in targets]
+                _write_remapped_weight_file(path, import_dir + filename, sources)
+                influence_list = list(dict.fromkeys(sources))
+
             # インフルエンス名と一致するジョイントがシーン内に無ければ警告
             joints_not_exist = []
             for joint in influence_list:
@@ -320,7 +698,8 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                 print(joints_not_exist)
 
             if obj in vertex_indices:
-                _import_weight_partial(obj, vertex_indices[obj], nu.list_diff(influence_list, joints_not_exist), dir, filename, method)
+                _import_weight_partial(obj, vertex_indices[obj], nu.list_diff(influence_list, joints_not_exist), import_dir, filename, method)
+                _restore_names(renamed)
                 continue
 
             # バインド済なら一度アンバインドする
@@ -350,8 +729,12 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                     print(f"bind error: {obj}")
 
             # インポート
-            cmds.deformerWeights(filename, im=True, method=method, deformer=skincluster, path=dir)
+            cmds.deformerWeights(filename, im=True, method=method, deformer=skincluster, path=import_dir)
             cmds.skinCluster(skincluster, e=True, forceNormalizeWeights=True)
+            _restore_names(renamed)
+
+    if remap:
+        shutil.rmtree(import_dir, ignore_errors=True)
 
     cmds.select(current_selections, replace=True)
 
@@ -483,23 +866,84 @@ def fast_export_weight(objects=None, specified_name=None):
         om.MGlobal.displayInfo(f"ウェイトエクスポート完了: {dir + filename}")
 
 
-def fast_import_weight(objects=None, specified_name=None):
+def _set_weights_partial(obj, vertex_indices, influences, weights):
+    """バインド済みのオブジェクトの指定頂点にだけウェイトを設定し、他の頂点は現在のウェイトを維持する
+
+    influences のうち skinCluster に無いものは weight 0 で追加するため、インフルエンスは現在のものと influences の和集合になる。
+    指定頂点のウェイトは influences だけにして正規化する。weights の合計が 0 の頂点は現在のウェイトを維持する。
+
+    Args:
+        obj (str): 対象のオブジェクト。skinCluster を持つこと
+        vertex_indices (list[int]): ウェイトを設定する頂点のインデックス
+        influences (list[str]): weights の列に対応するインフルエンス名。シーンに存在するもの
+        weights (list[float]): 全頂点について、頂点ごとに influences の順で並んだウェイト
+    """
+    skincluster = cmds.ls(cmds.listHistory(obj), type="skinCluster")[0]
+
+    slist = om.MSelectionList()
+    slist.add(obj)
+    slist.add(skincluster)
+    dp_obj = slist.getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+
+    # 足りないインフルエンスを weight 0 で追加し、現在のウェイトを変えずに和集合の列順で取得できるようにする
+    current_influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
+    missing = nu.list_diff(influences, current_influences)
+
+    if missing:
+        cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+
+    all_influences = current_influences + missing
+    index_by_name = {dp.partialPathName(): fn_skin.indexForInfluenceObject(dp) for dp in fn_skin.influenceObjects()}
+    influence_indices = om.MIntArray([index_by_name[influence] for influence in all_influences])
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+
+    current_weights = list(fn_skin.getWeights(dp_obj, all_vtx_comp, influence_indices))
+
+    count = len(all_influences)
+    file_count = len(influences)
+    columns = [all_influences.index(influence) for influence in influences]
+
+    for vertex_index in vertex_indices:
+        row = [weights[i] for i in range(vertex_index * file_count, (vertex_index + 1) * file_count)]
+        total = sum(row)
+
+        # ファイルにウェイトが無い頂点は 0 にせず現在のウェイトを維持する
+        if total > 0:
+            base = vertex_index * count
+            current_weights[base:base + count] = [0.0] * count
+
+            for column, weight in zip(columns, row):
+                current_weights[base + column] = weight / total
+
+    # ウェイトは正規化済みなので、Maya の正規化による誤差の修正を避けるため設定中は正規化を無効にする
+    normalize_weights = cmds.getAttr(skincluster + ".normalizeWeights")
+    cmds.setAttr(skincluster + ".normalizeWeights", 0)
+    fn_skin.setWeights(dp_obj, all_vtx_comp, influence_indices, om.MDoubleArray(current_weights), normalize=False)
+    cmds.setAttr(skincluster + ".normalizeWeights", normalize_weights)
+
+
+def fast_import_weight(objects=None, specified_name=None, remap=False):
     """独自バイナリ形式のウェイトファイルからインフルエンスを取得して再バインドし、API でウェイトを設定する
+
+    頂点を選択して実行した場合は再バインドせず、選択頂点にだけウェイトを設定する。
 
     Args:
         objects (Transform or Mesh, optional): 対象のオブジェクト。省略時は選択オブジェクトを使用する. Defaults to None.
         specified_name (str, optional): ウェイトを読み込む際のファイル名。省略時はオブジェクト名。 Defaults to None.
+        remap (bool, optional): True なら名前が完全一致しないインフルエンスをダイアログで選んだジョイントへ読み替える. Defaults to False.
     """
     current_selections = cmds.ls(selection=True)
+    import_targets = _get_import_targets(objects)
 
-    if not objects:
-        objects = cmds.ls(selection=True, flatten=True)
+    if import_targets is None:
 
-        if not objects:
-            raise(Exception("no targets"))
+        return
 
-    elif not isinstance(objects, list):
-        raise(Exception())
+    objects, vertex_indices, _ = import_targets
 
     # 読み込み元がシーンのパスから決まるため未保存のシーンでは実行できない
     currentScene = cmds.file(q=True, sn=True)
@@ -509,6 +953,7 @@ def fast_import_weight(objects=None, specified_name=None):
         return
 
     dir = re.sub(r'/scenes/.+$', '/weights/', currentScene, 1)
+    remap_cache = {}
 
     for obj in objects:
         # meshでなければskip
@@ -544,13 +989,48 @@ def fast_import_weight(objects=None, specified_name=None):
 
         # インフルエンス名と一致するジョイントがシーン内に無ければ警告
         joints_not_exist = []
-        for joint in weight_file.influences:
-            if not cmds.objExists(joint):
-                joints_not_exist.append(joint)
 
-        if len(joints_not_exist) != 0:
-            print("The following joints do not exist in the scene:")
-            print(joints_not_exist)
+        if remap:
+            result, targets = _resolve_influences(weight_file.influences, remap_cache, f"Fast Import: {filename}")
+
+            if result == REMAP_ABORT:
+                break
+
+            if result == REMAP_SKIP:
+                continue
+
+            # 作成したジョイントで既存の名前が一意でなくなる場合があるため、パーシャルパスは読み替え先が全て決まってから求める
+            targets = [_partial_path_name(target) for target in targets]
+
+        else:
+            for joint in weight_file.influences:
+                if not cmds.objExists(joint):
+                    joints_not_exist.append(joint)
+
+            if len(joints_not_exist) != 0:
+                print("The following joints do not exist in the scene:")
+                print(joints_not_exist)
+
+        if remap:
+            joints = list(dict.fromkeys(targets))
+        else:
+            joints = nu.list_diff(weight_file.influences, joints_not_exist)
+
+        # シーンに無いインフルエンスの列を除いたウェイトを作る
+        if remap:
+            weights = _merge_weight_columns(weight_file.weights, targets, joints)
+        elif joints_not_exist:
+            count = len(weight_file.influences)
+            columns = [i for i, name in enumerate(weight_file.influences) if name not in joints_not_exist]
+            values = weight_file.weights
+            weights = om.MDoubleArray([values[base + c] for base in range(0, len(values), count) for c in columns])
+        else:
+            weights = om.MDoubleArray(weight_file.weights)
+
+        if obj in vertex_indices:
+            _set_weights_partial(obj, vertex_indices[obj], joints, weights)
+            om.MGlobal.displayInfo(f"ウェイトインポート完了: {dir + filename}")
+            continue
 
         # バインド済なら一度アンバインドする
         skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
@@ -565,8 +1045,6 @@ def fast_import_weight(objects=None, specified_name=None):
             cmds.skinCluster(obj, e=True, unbind=True)
 
         # ウェイトファイルに保存されていたインフルエンスだけで改めてバインドする
-        joints = nu.list_diff(weight_file.influences, joints_not_exist)
-
         try:
             skincluster = cmds.skinCluster(joints, obj, toSelectedBones=True, maximumInfluences=weight_file.max_influences, obeyMaxInfluences=False)[0]
 
@@ -576,15 +1054,6 @@ def fast_import_weight(objects=None, specified_name=None):
 
         cmds.setAttr(skincluster + ".maxInfluences", weight_file.max_influences)
         cmds.setAttr(skincluster + ".maintainMaxInfluences", weight_file.maintain_max_influences)
-
-        # シーンに無いインフルエンスの列を除いたウェイトを作る
-        if joints_not_exist:
-            count = len(weight_file.influences)
-            columns = [i for i, name in enumerate(weight_file.influences) if name not in joints_not_exist]
-            values = weight_file.weights
-            weights = om.MDoubleArray([values[base + c] for base in range(0, len(values), count) for c in columns])
-        else:
-            weights = om.MDoubleArray(weight_file.weights)
 
         # ウェイトの列順 (ジョイント名) に対応するインフルエンスインデックスを名前で引く
         fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(skincluster).getDependNode(0))
@@ -985,16 +1454,16 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label='')
-                ui.button(label='index', c=self.onImportWeightIndex, dgc=self.onImportWeightIndexB, annotation="L: ReBind\nM: Keep Bind")
-                ui.button(label='nearest', c=self.onImportWeightNearest, dgc=self.onImportWeightNearestB, annotation="L: ReBind\nM: Keep Bind")
+                ui.button(label='index', c=self.onImportWeightIndex, dgc=self.onImportWeightIndexB, annotation="L: ReBind\nM: Keep Bind\nShift+Lクリック: 読み替えインポート")
+                ui.button(label='nearest', c=self.onImportWeightNearest, dgc=self.onImportWeightNearestB, annotation="L: ReBind\nM: Keep Bind\nShift+Lクリック: 読み替えインポート")
                 # ui.button(label='barycentric', c=self.onImportWeightBarycentric, dgc=self.onImportWeightOptions, annotation="L: ReBind\nM: Keep Bind")
-                ui.button(label='bilinear', c=self.onImportWeightBilinear, dgc=self.onImportWeightBilinearB, annotation="L: ReBind\nM: Keep Bind")
-                ui.button(label='over', c=self.onImportWeightOver, dgc=self.onImportWeightOverB, annotation="L: ReBind\nM: Keep Bind")
+                ui.button(label='bilinear', c=self.onImportWeightBilinear, dgc=self.onImportWeightBilinearB, annotation="L: ReBind\nM: Keep Bind\nShift+Lクリック: 読み替えインポート")
+                ui.button(label='over', c=self.onImportWeightOver, dgc=self.onImportWeightOverB, annotation="L: ReBind\nM: Keep Bind\nShift+Lクリック: 読み替えインポート")
 
             with ui.row_layout():
                 ui.header(label='')
                 ui.button(label='Fast Export', c=self.onFastExportWeight)
-                ui.button(label='Fast Import', c=self.onFastImportWeight)
+                ui.button(label='Fast Import', c=self.onFastImportWeight, annotation="Shift+Lクリック: 読み替えインポート")
 
             ui.separator(width=separator_width)
 
@@ -1539,29 +2008,29 @@ class NN_ToolWindow(object):
     def onExportWeightOptions(self, *args):
         mel.eval('ExportDeformerWeights')
 
-    def import_weight(self, method, unbind):
+    def import_weight(self, method, unbind, remap=False):
         is_specify_name = ui.get_value(self.cb_specify_name)
         filename = ui.get_value(self.eb_tempname)
 
         if is_specify_name:
-            import_weight(specified_name=filename, method=method, unbind=unbind)
+            import_weight(specified_name=filename, method=method, unbind=unbind, remap=remap)
         else:
-            import_weight(method=method, unbind=unbind)
+            import_weight(method=method, unbind=unbind, remap=remap)
 
     def onImportWeightIndex(self, *args):
-        self.import_weight(method=BM_INDEX, unbind=True)
+        self.import_weight(method=BM_INDEX, unbind=True, remap=ui.is_shift())
 
     def onImportWeightNearest(self, *args):
-        self.import_weight(method=BM_NEAREST, unbind=True)
+        self.import_weight(method=BM_NEAREST, unbind=True, remap=ui.is_shift())
 
     def onImportWeightBarycentric(self, *args):
         self.import_weight(method=BM_BARYCENTRIC, unbind=True)
 
     def onImportWeightBilinear(self, *args):
-        self.import_weight(method=BM_BILINEAR, unbind=True)
+        self.import_weight(method=BM_BILINEAR, unbind=True, remap=ui.is_shift())
 
     def onImportWeightOver(self, *args):
-        self.import_weight(method=BM_OVER, unbind=False)
+        self.import_weight(method=BM_OVER, unbind=False, remap=ui.is_shift())
 
     def onImportWeightIndexB(self, *args):
         self.import_weight(method=BM_INDEX, unbind=False)
@@ -1595,9 +2064,9 @@ class NN_ToolWindow(object):
         filename = ui.get_value(self.eb_tempname)
 
         if is_specify_name:
-            fast_import_weight(specified_name=filename)
+            fast_import_weight(specified_name=filename, remap=ui.is_shift())
         else:
-            fast_import_weight()
+            fast_import_weight(remap=ui.is_shift())
 
     def onBindOptions(self, *args):
         mel.eval('SmoothBindSkinOptions')

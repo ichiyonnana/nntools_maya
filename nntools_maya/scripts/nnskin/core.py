@@ -1,3 +1,4 @@
+import itertools
 import math
 import re
 import maya.cmds as cmds
@@ -109,7 +110,7 @@ def curve_function(x, mode, formula=None):
         raise ValueError(f"不明なモード: {mode}")
 
 
-def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", formula=None):
+def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", formula=None, use_orig=False):
     """
     指定した代表点のウェイトと座標で指定した対象頂点のウェイトをリニアにする
     vts:
@@ -120,17 +121,23 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
     end_vts_points:
         複数代表点の座標をリストでまとめたもの
         [[x,y,z], [x,y,z], ...]
+    use_orig:
+        True なら操作対象頂点の座標を Orig シェイプの同じ頂点 ID の頂点から取る
     """
 
     # 頂点に変換
     vts = conv_to_vtx(target)
+    points = get_points(vts, use_orig=use_orig)
+
+    if points is None:
+        return
 
     # スキンクラスター取得
     sc = get_skincluster(nu.get_object(vts[0]))
 
     # 各頂点に対して、代表頂点を結ぶ直線上の最も近い点を求め
     # その点の位置で代表頂点のウェイトを内分した値を設定する
-    for vtx in vts:
+    for vtx, point in zip(vts, points):
 
         # 代表点間の距離
         total_distance = nu.distance(end_vts_points[0], end_vts_points[1])
@@ -138,7 +145,7 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
         # 操作対象の頂点に一番近い直線上の座標を求める
         # この点が代表点間の線分範囲外なら値は近い方の代表点のウェイトで飽和させる (ウェイトの性質上外延はしたくない)
         ratio0 = 1  # end_vts_weights[0] の割合
-        nearest_point = nu.nearest_point_on_line(end_vts_points[0], end_vts_points[1], nu.point_from_vertex(vtx))
+        nearest_point = nu.nearest_point_on_line(end_vts_points[0], end_vts_points[1], point)
         d0 = nu.distance(nearest_point, end_vts_points[0])
         d1 = nu.distance(nearest_point, end_vts_points[1])
         if d0 > total_distance or d1 > total_distance:
@@ -165,7 +172,7 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
 
 
 @deco.repeatable
-def linearize_weight_with_farthest_points(mode, formula):
+def linearize_weight_with_farthest_points(mode, formula, use_orig=False):
     """
     選択頂点のウェイトを距離でリニアにする
     代表点も選択頂点内から選ぶ
@@ -173,33 +180,93 @@ def linearize_weight_with_farthest_points(mode, formula):
 
     selections = cmds.ls(selection=True, flatten=True)
     vts = conv_to_vtx(selections)
+    points = get_points(vts, use_orig=use_orig)
+
+    if points is None:
+        return
 
     # 最も離れた2点を代表点にする
-    end_vts = nu.get_most_distant_vts(vts)
+    end_indices = max(itertools.combinations(range(len(vts)), 2), key=lambda pair: nu.distance(points[pair[0]], points[pair[1]]))
 
     # 代表点のウェイトリストと座標リスト
-    end_vts_weights = [get_vtx_weight(vtx) for vtx in end_vts]
-    end_vts_points = [nu.point_from_vertex(vtx) for vtx in end_vts]
-    _linearize_weight(vts, end_vts_weights, end_vts_points, mode=mode, formula=formula)
+    end_vts_weights = [get_vtx_weight(vts[i]) for i in end_indices]
+    end_vts_points = [points[i] for i in end_indices]
+    _linearize_weight(vts, end_vts_weights, end_vts_points, mode=mode, formula=formula, use_orig=use_orig)
+
+
+@deco.repeatable
+def linearize_weight_end_to_end(mode, formula=None, use_orig=False):
+    """
+    選択頂点のウェイトを道のりでリニアにする
+    選択頂点もしくは選択エッジをトポロジーで並べ、両端の2頂点を代表点とする
+    """
+    selections = cmds.ls(selection=True, flatten=True)
+
+    if not selections:
+        return
+
+    edges = cmds.filterExpand(selections, sm=32)
+    is_edge_selection = bool(edges) and len(edges) == len(selections)
+
+    if is_edge_selection:
+        end_vts = nu.get_end_vtx_e(edges)
+        vts = conv_to_vtx(edges)
+    else:
+        vts = conv_to_vtx(selections)
+        end_vts = nu.get_end_vtx_v(vts)
+
+    # ループや分岐があると両端が定まらない
+    if len(end_vts) != 2:
+        cmds.warning("端が 2 つの連続した頂点列もしくはエッジ列を選択してください")
+        return
+
+    if is_edge_selection:
+        sorted_vts = nu.sortVtx(edges, first_vtx=end_vts[0])
+    else:
+        sorted_vts = nu.sort_vertices(vts)
+
+    if len(sorted_vts) != len(vts):
+        cmds.warning("端が 2 つの連続した頂点列もしくはエッジ列を選択してください")
+        return
+
+    points = get_points(sorted_vts, use_orig=use_orig)
+
+    if points is None:
+        return
+
+    # 先頭頂点から各頂点までの道のり
+    lengths = [nu.distance(points[i], points[i + 1]) for i in range(len(points) - 1)]
+    path_lengths = [0.0] + list(itertools.accumulate(lengths))
+    total_length = path_lengths[-1]
+
+    end_vts_weights = [get_vtx_weight(sorted_vts[0]), get_vtx_weight(sorted_vts[-1])]
+    sc = get_skincluster(sorted_vts[0])
+
+    for vtx, path_length in zip(sorted_vts, path_lengths):
+        ratio = curve_function(1 - path_length / total_length, mode=mode, formula=formula)
+        weight_list = [(i, end_vts_weights[0][i] * ratio + end_vts_weights[1][i] * (1 - ratio)) for i in end_vts_weights[0]]
+        cmds.skinPercent(sc, vtx, transformValue=weight_list)
 
 
 # linearize_weight_selected_with_specified_end_points で使用する代表点情報
 specified_end_vts_weights = []
 specified_end_vts_points = []
+# 各代表点の座標を Orig シェイプから取ったかどうか
+specified_end_vts_use_origs = []
 
 
 @deco.repeatable
-def set_end_point_with_selection():
+def set_end_point_with_selection(use_orig=False):
     """
     選択コンポーネントの平均値を代表点に設定する
     """
     selections = cmds.ls(selection=True, flatten=True)
     vts = conv_to_vtx(selections)
-    set_end_point_with_vts(vts)
+    set_end_point_with_vts(vts, use_orig=use_orig)
 
 
 @deco.repeatable
-def set_multi_end_points_with_selection():
+def set_multi_end_points_with_selection(use_orig=False):
     """
     複数ある選択コンポーネントで複数代表点を設定する
     """
@@ -207,18 +274,87 @@ def set_multi_end_points_with_selection():
     vts = conv_to_vtx(selections)
 
     for vtx in vts:
-        set_end_point_with_vts([vtx])
+        if not set_end_point_with_vts([vtx], use_orig=use_orig):
+            break
+
+
+def get_orig_points(vts):
+    """
+    頂点と同じ頂点 ID を持つ Orig シェイプの頂点のワールド座標を返す
+    ヒストリーがあるとトポロジーが変わっている可能性があり頂点 ID で対応を取れないため、警告して None を返す
+
+    Args:
+        vts (list[str]): 頂点を表すコンポーネント文字列のリスト
+
+    Returns:
+        list[list[float, float, float]]: vts と同じ順序の座標のリスト。Orig シェイプが無いかヒストリーがある場合は None
+    """
+    orig_shapes = {}
+    points = []
+
+    for vtx in vts:
+        shape = nu.get_object(vtx)
+
+        if shape not in orig_shapes:
+            if cmds.ls(cmds.listHistory(shape), type="polyBase"):
+                cmds.warning(f"ヒストリーがあるため Orig シェイプの頂点を特定できません。ヒストリーを削除してください: {shape}")
+
+                return None
+
+            orig_shape = nu.get_orig_shape(shape)
+
+            if not orig_shape:
+                cmds.warning(f"Orig シェイプがありません: {shape}")
+
+                return None
+
+            orig_shapes[shape] = orig_shape
+
+        index = re.search(r"\[(\d+)\]", vtx).group(1)
+        points.append(nu.point_from_vertex(f"{orig_shapes[shape]}.vtx[{index}]"))
+
+    return points
+
+
+def get_points(vts, use_orig=False):
+    """
+    頂点のワールド座標を返す
+
+    Args:
+        vts (list[str]): 頂点を表すコンポーネント文字列のリスト
+        use_orig (bool): True なら Orig シェイプの同じ頂点 ID の頂点から座標を取る
+
+    Returns:
+        list[list[float, float, float]]: vts と同じ順序の座標のリスト。use_orig が True で Orig の座標を取れない場合は None
+    """
+    if use_orig:
+        return get_orig_points(vts)
+
+    return [nu.point_from_vertex(vtx) for vtx in vts]
 
 
 @deco.repeatable
-def set_end_point_with_vts(vts):
+def set_end_point_with_vts(vts, use_orig=False):
     """
     選択コンポーネントを代表点にする
     複数ある場合は平均位置の平均ウェイト
+
+    Args:
+        vts (list[str]): 代表点にする頂点を表すコンポーネント文字列のリスト
+        use_orig (bool): True なら代表点の座標を Orig シェイプの同じ頂点 ID の頂点から取る
+
+    Returns:
+        bool: 代表点を設定できたら True
     """
 
     global specified_end_vts_weights
     global specified_end_vts_points
+    global specified_end_vts_use_origs
+
+    points = get_points(vts, use_orig=use_orig)
+
+    if points is None:
+        return False
 
     # 1頂点1辞書でウェイト取得してリストにする
     vts_weight = [get_vtx_weight(vtx) for vtx in vts]
@@ -233,7 +369,6 @@ def set_end_point_with_vts(vts):
                 avg_vtc_weight[influence] = 0
             avg_vtc_weight[influence] += weight / vts_count
 
-    points = [nu.point_from_vertex(vtx) for vtx in vts]
     avg_vtc_point = [sum([point[0] for point in points]) / vts_count,
                      sum([point[1] for point in points]) / vts_count,
                      sum([point[2] for point in points]) / vts_count]
@@ -241,19 +376,30 @@ def set_end_point_with_vts(vts):
     if len(specified_end_vts_weights) < 2:
         specified_end_vts_weights.append(avg_vtc_weight)
         specified_end_vts_points.append(avg_vtc_point)
+        specified_end_vts_use_origs.append(use_orig)
 
     specified_end_vts_weights = [avg_vtc_weight, specified_end_vts_weights[0]]
     specified_end_vts_points = [avg_vtc_point, specified_end_vts_points[0]]
+    specified_end_vts_use_origs = [use_orig, specified_end_vts_use_origs[0]]
+
+    return True
 
 
 @deco.repeatable
-def linearize_weight_with_specified_points(mode, formula=None):
+def linearize_weight_with_specified_points(mode, formula=None, use_orig=False):
     """
     選択頂点のウェイトを距離でリニアにする
     代表点は事前に指定したものを使用する
     """
     global specified_end_vts_weights
     global specified_end_vts_points
+    global specified_end_vts_use_origs
+
+    # 代表点と操作対象頂点の座標が別の空間にならないよう、登録時と Orig の指定が違えば実行しない
+    if any(x != use_orig for x in specified_end_vts_use_origs):
+        cmds.warning("代表点を登録したときと Orig チェックの状態が違います。登録時の状態に戻すか、代表点を登録し直してください")
+
+        return
 
     selections = cmds.ls(selection=True, flatten=True)
     vts = conv_to_vtx(selections)
@@ -262,7 +408,7 @@ def linearize_weight_with_specified_points(mode, formula=None):
     end_vts = nu.get_most_distant_vts(vts)
 
     # 代表点のウェイトリストと座標リスト
-    _linearize_weight(vts, specified_end_vts_weights, specified_end_vts_points, mode=mode, formula=formula)
+    _linearize_weight(vts, specified_end_vts_weights, specified_end_vts_points, mode=mode, formula=formula, use_orig=use_orig)
 
 
 # ウェイトのコピー元になる代理頂点
@@ -292,7 +438,9 @@ def copy_weight(selections=None):
     """
     global weightclipboard
 
-    selections = cmds.ls(selection=True, flatten=True)
+    if not selections:
+        selections = cmds.ls(selection=True, flatten=True)
+
     vts = conv_to_vtx(selections)
     # 1頂点1辞書でウェイト取得してリストにする
     vts_weight = [get_vtx_weight(vtx) for vtx in vts]
@@ -334,10 +482,28 @@ def paste_weight_as_possible(selections=None):
         return
 
     vts = conv_to_vtx(selections)
-    sc = get_skincluster(vts[0])
+
+    # オブジェクトごとに skinCluster とインフルエンスが異なるので頂点をオブジェクト単位にまとめる
+    vts_by_object = {}
     for vtx in vts:
-        weight_list = [(i, w) for i, w in weightclipboard.items()]
-        cmds.skinPercent(sc, vtx, transformValue=weight_list)
+        vts_by_object.setdefault(nu.get_object(vtx), []).append(vtx)
+
+    for obj, obj_vts in vts_by_object.items():
+        sc = get_skincluster(obj)
+        influences = cmds.skinCluster(sc, q=True, influence=True)
+        weight_list = [(i, w) for i, w in weightclipboard.items() if i in influences]
+        total = sum(w for _, w in weight_list)
+
+        if total <= 0:
+            print(f"共通するインフルエンスにウェイトがありません: {obj}")
+            continue
+
+        # ペースト先に無いインフルエンスの分はペーストするインフルエンスに比率で配分する
+        # 合計が 1 になるのでペースト先にしか無いインフルエンスは 0 になる
+        weight_list = [(i, w / total) for i, w in weight_list]
+
+        for vtx in obj_vts:
+            cmds.skinPercent(sc, vtx, transformValue=weight_list)
 
 
 def paste_weight_force(selections=None):
@@ -345,10 +511,31 @@ def paste_weight_force(selections=None):
     選択頂点へ保存したウェイトをペーストする
     別オブジェクトへのペースト等でインフルエンスが足りないときは add influence する
     """
+    global weightclipboard
 
-    influences = weightclipboard.keys()
-    obj = nu.get_object(selections)
-    cmds.addInfluence(obj, influences)
+    # コピーしているウェイト情報が無ければ終了
+    if not weightclipboard:
+        return
+
+    # 引数で操作対象が指定されていなければ現在の選択コンポーネントを使用する
+    if not selections:
+        selections = cmds.ls(selection=True, flatten=True)
+
+    # この時点で操作対象がなければ終了 (引数未指定かつコンポーネント未選択)
+    if len(selections) == 0:
+        return
+
+    vts = conv_to_vtx(selections)
+    objects = {nu.get_object(vtx) for vtx in vts}
+
+    for obj in objects:
+        sc = get_skincluster(obj)
+        influences = cmds.skinCluster(sc, q=True, influence=True)
+        missing = [i for i in weightclipboard if i not in influences]
+
+        if missing:
+            cmds.skinCluster(sc, e=True, addInfluence=missing, weight=0)
+
     paste_weight_as_possible(selections)
 
 
@@ -545,11 +732,12 @@ class NN_ToolWindow(object):
                 ui.header(label="Set")
                 cmds.button(l='End (Avg)', width=ui.width(2.5), c=self.on_set_end_point)
                 cmds.button(l='End (Multi)', width=ui.width(2.5), c=self.on_set_multi_end_point)
+                self.cb_orig = ui.check_box(label="Orig", v=False)
 
             with ui.row_layout():
                 ui.header(label="Linearize")
                 cmds.button(l='Specified', width=ui.width(2), c=self.on_linearize_specified)
-                cmds.button(l='End to End')
+                cmds.button(l='End to End', c=self.on_linearize_end_to_end)
                 cmds.button(l='Farthest', width=ui.width(2), c=self.on_linearize_farthest)
 
             with ui.row_layout():
@@ -629,11 +817,11 @@ class NN_ToolWindow(object):
 
     @deco.undo_chunk
     def on_set_end_point(self, *args):
-        set_end_point_with_selection()
+        set_end_point_with_selection(use_orig=ui.get_value(self.cb_orig))
 
     @deco.undo_chunk
     def on_set_multi_end_point(self, *args):
-        set_multi_end_points_with_selection()
+        set_multi_end_points_with_selection(use_orig=ui.get_value(self.cb_orig))
 
     @deco.undo_chunk
     def on_set_proxy_point(self, *args):
@@ -643,7 +831,7 @@ class NN_ToolWindow(object):
 
     @deco.undo_chunk
     def on_linearize_farthest(self, *args):
-        linearize_weight_with_farthest_points(mode=self._get_mode(), formula=self.get_formula())
+        linearize_weight_with_farthest_points(mode=self._get_mode(), formula=self.get_formula(), use_orig=ui.get_value(self.cb_orig))
 
     def _get_mode(self):
         radio_button_name = cmds.radioCollection(self.rbc_mode, q=True, select=True)
@@ -655,7 +843,11 @@ class NN_ToolWindow(object):
 
     @deco.undo_chunk
     def on_linearize_specified(self, *args):
-        linearize_weight_with_specified_points(mode=self._get_mode(), formula=self.get_formula())
+        linearize_weight_with_specified_points(mode=self._get_mode(), formula=self.get_formula(), use_orig=ui.get_value(self.cb_orig))
+
+    @deco.undo_chunk
+    def on_linearize_end_to_end(self, *args):
+        linearize_weight_end_to_end(mode=self._get_mode(), formula=self.get_formula(), use_orig=ui.get_value(self.cb_orig))
 
     @deco.undo_chunk
     def on_copy_proxy(self, *args):

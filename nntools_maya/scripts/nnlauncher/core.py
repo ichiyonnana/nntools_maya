@@ -49,6 +49,7 @@ class NN_ToolWindow(object):
         "nndeform",
         "nntexture",
         "nnline",
+        "nnweighteditor",
         ]
 
     def __init__(self):
@@ -112,7 +113,7 @@ class NN_ToolWindow(object):
                 ui.header(label="Etc:")
                 ui.button(label="Skin", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSKin)
                 ui.button(label="Subdiv", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSubdiv)
-                ui.button(label="Anim", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onAnim)
+                ui.button(label="Weight", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onWeightEditor)
                 ui.button(label="Transform", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onTransform)
 
             with ui.row_layout():
@@ -125,6 +126,7 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="")
                 ui.button(label="Line", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onLine)
+                ui.button(label="Anim", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onAnim)
 
             ui.separator(height=ui.height(0.5))
 
@@ -295,6 +297,14 @@ class NN_ToolWindow(object):
         import nnanim.core
         self._reset_window_pref(nnanim.core)
         nnanim.core.main()
+        if not ui.is_shift():
+            cmds.deleteUI(self.window, window=True)
+
+    def onWeightEditor(self, *args):
+        """"""
+        import nnweighteditor.core
+        self._reset_window_pref(nnweighteditor.core)
+        nnweighteditor.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
 
