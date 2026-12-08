@@ -1,3 +1,4 @@
+import itertools
 import math
 import re
 import maya.cmds as cmds
@@ -181,6 +182,54 @@ def linearize_weight_with_farthest_points(mode, formula):
     end_vts_weights = [get_vtx_weight(vtx) for vtx in end_vts]
     end_vts_points = [nu.point_from_vertex(vtx) for vtx in end_vts]
     _linearize_weight(vts, end_vts_weights, end_vts_points, mode=mode, formula=formula)
+
+
+@deco.repeatable
+def linearize_weight_end_to_end(mode, formula=None):
+    """
+    選択頂点のウェイトを道のりでリニアにする
+    選択頂点もしくは選択エッジをトポロジーで並べ、両端の2頂点を代表点とする
+    """
+    selections = cmds.ls(selection=True, flatten=True)
+
+    if not selections:
+        return
+
+    edges = cmds.filterExpand(selections, sm=32)
+    is_edge_selection = bool(edges) and len(edges) == len(selections)
+
+    if is_edge_selection:
+        end_vts = nu.get_end_vtx_e(edges)
+        vts = conv_to_vtx(edges)
+    else:
+        vts = conv_to_vtx(selections)
+        end_vts = nu.get_end_vtx_v(vts)
+
+    # ループや分岐があると両端が定まらない
+    if len(end_vts) != 2:
+        cmds.warning("端が 2 つの連続した頂点列もしくはエッジ列を選択してください")
+        return
+
+    if is_edge_selection:
+        sorted_vts = nu.sortVtx(edges, first_vtx=end_vts[0])
+    else:
+        sorted_vts = nu.sort_vertices(vts)
+
+    if len(sorted_vts) != len(vts):
+        cmds.warning("端が 2 つの連続した頂点列もしくはエッジ列を選択してください")
+        return
+
+    # 先頭頂点から各頂点までの道のり
+    path_lengths = [0.0] + list(itertools.accumulate(nu.length_each_vertices(sorted_vts)))
+    total_length = path_lengths[-1]
+
+    end_vts_weights = [get_vtx_weight(sorted_vts[0]), get_vtx_weight(sorted_vts[-1])]
+    sc = get_skincluster(sorted_vts[0])
+
+    for vtx, path_length in zip(sorted_vts, path_lengths):
+        ratio = curve_function(1 - path_length / total_length, mode=mode, formula=formula)
+        weight_list = [(i, end_vts_weights[0][i] * ratio + end_vts_weights[1][i] * (1 - ratio)) for i in end_vts_weights[0]]
+        cmds.skinPercent(sc, vtx, transformValue=weight_list)
 
 
 # linearize_weight_selected_with_specified_end_points で使用する代表点情報
@@ -590,7 +639,7 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="Linearize")
                 cmds.button(l='Specified', width=ui.width(2), c=self.on_linearize_specified)
-                cmds.button(l='End to End')
+                cmds.button(l='End to End', c=self.on_linearize_end_to_end)
                 cmds.button(l='Farthest', width=ui.width(2), c=self.on_linearize_farthest)
 
             with ui.row_layout():
@@ -697,6 +746,10 @@ class NN_ToolWindow(object):
     @deco.undo_chunk
     def on_linearize_specified(self, *args):
         linearize_weight_with_specified_points(mode=self._get_mode(), formula=self.get_formula())
+
+    @deco.undo_chunk
+    def on_linearize_end_to_end(self, *args):
+        linearize_weight_end_to_end(mode=self._get_mode(), formula=self.get_formula())
 
     @deco.undo_chunk
     def on_copy_proxy(self, *args):
