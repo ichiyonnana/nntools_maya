@@ -3,10 +3,21 @@ import shutil
 import tempfile
 
 import maya.cmds as cmds
+import maya.OpenMayaUI as omui
+
+if int(cmds.about(version=True)) >= 2025:
+    from shiboken6 import wrapInstance
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton
+    from PySide6.QtCore import Qt, QSettings
+else:
+    from shiboken2 import wrapInstance
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton
+    from PySide2.QtCore import Qt, QSettings
+
+from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
 import nnutil.core as nu
 import nnutil.decorator as deco
-import nnutil.ui as ui
 
 
 window_name = "NN_WeightEditor"
@@ -166,54 +177,70 @@ def transfer_weight(source, targets):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-class NN_ToolWindow(object):
+class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     """ここにツールの説明."""
 
-    window_width = 251
-    window_height = 220
-
-    def __init__(self):
+    def __init__(self, parent=None):
         """コンストラクタ.
 
         UIウィンドウの設定
         コンポーネント選択順序を保存するプリファレンスの設定
-        Undo チャンク用のフラグ初期化
+
+        Args:
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
         """
-        self.window = window_name
-        self.title = window_name
-        self.size = (self.window_width, self.window_height)
+        super(NN_ToolWindow, self).__init__(parent=parent)
+
+        # cmds.window と cmds.deleteUI から window_name で引けるようにする
+        self.setObjectName(window_name)
+        self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
+        self.setWindowTitle(window_name)
+
+        self.settings = QSettings("NNTools", window_name)
 
         cmds.selectPref(trackSelectionOrder=True)
-
-        self.is_chunk_open = False
 
         self.copied_objects = []
 
     def create(self):
-        """ウィンドウの作成."""
-        if cmds.window(self.window, exists=True):
-            cmds.deleteUI(self.window, window=True)
-
-        self.window = cmds.window(
-            self.window,
-            t=self.title,
-            widthHeight=self.size,
-            sizeable=False,
-            maximizeButton=False,
-            minimizeButton=False,
-            resizeToFitChildren=True
-        )
-
+        """ウィンドウの作成と表示."""
         self.layout()
-        cmds.showWindow(self.window)
+        self.setFixedSize(self.sizeHint())
+
+        if self.settings.value("geometry"):
+            self.restoreGeometry(self.settings.value("geometry"))
+
+        self.show()
 
     def layout(self):
         """UI レイアウト."""
-        with ui.column_layout():
-            with ui.row_layout():
-                ui.button(label="Copy", c=self.on_copy)
-                ui.button(label="Paste", c=self.on_paste)
-                ui.button(label="Transfer", c=self.on_transfer)
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        outer_margin = round(1 * scale)
+        spacing = round(2 * scale)
+
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+
+        column = QVBoxLayout(central_widget)
+        column.setSpacing(spacing)
+        column.setContentsMargins(outer_margin, outer_margin, outer_margin, outer_margin)
+
+        row = QHBoxLayout()
+        row.setSpacing(spacing)
+        column.addLayout(row)
+
+        for label, handler in (("Copy", self.on_copy), ("Paste", self.on_paste), ("Transfer", self.on_transfer)):
+            button = QPushButton(label)
+            button.clicked.connect(handler)
+            row.addWidget(button)
+
+    def moveEvent(self, event):
+        """ウィンドウ位置の保存.
+
+        Args:
+            event (QMoveEvent): 移動イベント
+        """
+        self.settings.setValue("geometry", self.saveGeometry())
 
     def on_copy(self, *args):
         """選択オブジェクトをウェイトの転送元として保存する."""
@@ -256,9 +283,28 @@ class NN_ToolWindow(object):
         transfer_weight(selections[0], selections[1:])
 
 
+def maya_main_window():
+    """Maya のメインウィンドウを取得する.
+
+    Returns:
+        QMainWindow: Maya のメインウィンドウ。取得できなければ None
+    """
+    main_window_ptr = omui.MQtUtil.mainWindow()
+
+    if main_window_ptr is None:
+
+        return None
+
+    return wrapInstance(int(main_window_ptr), QMainWindow)
+
+
 def main():
     """メイン関数."""
-    NN_ToolWindow().create()
+    # リロード後もクラス変数ではなく名前で既存のウィンドウを見つけられるよう cmds で閉じる
+    if cmds.window(window_name, exists=True):
+        cmds.deleteUI(window_name, window=True)
+
+    NN_ToolWindow(parent=maya_main_window()).create()
 
 
 if __name__ == "__main__":
