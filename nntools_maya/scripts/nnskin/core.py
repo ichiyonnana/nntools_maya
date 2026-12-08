@@ -292,7 +292,9 @@ def copy_weight(selections=None):
     """
     global weightclipboard
 
-    selections = cmds.ls(selection=True, flatten=True)
+    if not selections:
+        selections = cmds.ls(selection=True, flatten=True)
+
     vts = conv_to_vtx(selections)
     # 1頂点1辞書でウェイト取得してリストにする
     vts_weight = [get_vtx_weight(vtx) for vtx in vts]
@@ -334,10 +336,28 @@ def paste_weight_as_possible(selections=None):
         return
 
     vts = conv_to_vtx(selections)
-    sc = get_skincluster(vts[0])
+
+    # オブジェクトごとに skinCluster とインフルエンスが異なるので頂点をオブジェクト単位にまとめる
+    vts_by_object = {}
     for vtx in vts:
-        weight_list = [(i, w) for i, w in weightclipboard.items()]
-        cmds.skinPercent(sc, vtx, transformValue=weight_list)
+        vts_by_object.setdefault(nu.get_object(vtx), []).append(vtx)
+
+    for obj, obj_vts in vts_by_object.items():
+        sc = get_skincluster(obj)
+        influences = cmds.skinCluster(sc, q=True, influence=True)
+        weight_list = [(i, w) for i, w in weightclipboard.items() if i in influences]
+        total = sum(w for _, w in weight_list)
+
+        if total <= 0:
+            print(f"共通するインフルエンスにウェイトがありません: {obj}")
+            continue
+
+        # ペースト先に無いインフルエンスの分はペーストするインフルエンスに比率で配分する
+        # 合計が 1 になるのでペースト先にしか無いインフルエンスは 0 になる
+        weight_list = [(i, w / total) for i, w in weight_list]
+
+        for vtx in obj_vts:
+            cmds.skinPercent(sc, vtx, transformValue=weight_list)
 
 
 def paste_weight_force(selections=None):
@@ -345,10 +365,31 @@ def paste_weight_force(selections=None):
     選択頂点へ保存したウェイトをペーストする
     別オブジェクトへのペースト等でインフルエンスが足りないときは add influence する
     """
+    global weightclipboard
 
-    influences = weightclipboard.keys()
-    obj = nu.get_object(selections)
-    cmds.addInfluence(obj, influences)
+    # コピーしているウェイト情報が無ければ終了
+    if not weightclipboard:
+        return
+
+    # 引数で操作対象が指定されていなければ現在の選択コンポーネントを使用する
+    if not selections:
+        selections = cmds.ls(selection=True, flatten=True)
+
+    # この時点で操作対象がなければ終了 (引数未指定かつコンポーネント未選択)
+    if len(selections) == 0:
+        return
+
+    vts = conv_to_vtx(selections)
+    objects = {nu.get_object(vtx) for vtx in vts}
+
+    for obj in objects:
+        sc = get_skincluster(obj)
+        influences = cmds.skinCluster(sc, q=True, influence=True)
+        missing = [i for i in weightclipboard if i not in influences]
+
+        if missing:
+            cmds.skinCluster(sc, e=True, addInfluence=missing, weight=0)
+
     paste_weight_as_possible(selections)
 
 
