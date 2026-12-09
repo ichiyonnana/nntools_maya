@@ -13,14 +13,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle
     from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide6.QtGui import QIntValidator, QColor
+    from PySide6.QtGui import QIntValidator, QColor, QPen
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle
     from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide2.QtGui import QIntValidator, QColor
+    from PySide2.QtGui import QIntValidator, QColor, QPen
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -50,6 +50,9 @@ ROUND_DIGITS = 2
 
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
+
+# スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
+KEEP_BACKGROUND_ROLE = Qt.UserRole + 1
 
 
 def _get_skincluster(obj):
@@ -190,6 +193,24 @@ def is_influence_locked(influence):
     attr = influence + ".lockInfluenceWeights"
 
     return cmds.objExists(attr) and cmds.getAttr(attr)
+
+
+def _add_influences(skincluster, influences):
+    """skinCluster にインフルエンスをウェイト 0 で追加する. 既存のウェイトとシーンの選択は変えない
+
+    skinCluster の addInfluence は追加したインフルエンスを選択するので、追加前の選択に戻す。
+
+    Args:
+        skincluster (str): インフルエンスを追加する skinCluster
+        influences (list[str]): 追加するインフルエンス名
+    """
+    selection = cmds.ls(selection=True, long=True)
+    cmds.skinCluster(skincluster, e=True, addInfluence=influences, weight=0)
+
+    if selection:
+        cmds.select(selection, replace=True)
+    else:
+        cmds.select(clear=True)
 
 
 def set_influences_locked(influences, locked):
@@ -621,7 +642,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     missing = [path for path in dict.fromkeys(influence_paths + list(parent_by_influence.values())) if path not in bound_paths]
 
     if missing:
-        cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+        _add_influences(skincluster, missing)
 
     dp_obj, fn_skin = _get_skin_function_set(obj)
     influence_dps = fn_skin.influenceObjects()
@@ -1052,6 +1073,35 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+class KeepBackgroundDelegate(QStyledItemDelegate):
+    """KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる.
+
+    選択していることは選択色の枠で示す。
+    """
+
+    def paint(self, painter, option, index):
+        """セルを描画する.
+
+        Args:
+            painter (QPainter): 描画に使うペインター
+            option (QStyleOptionViewItem): 描画のオプション
+            index (QModelIndex): 描画するセルのインデックス
+        """
+        if not (index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected):
+            super().paint(painter, option, index)
+
+            return
+
+        unselected_option = QStyleOptionViewItem(option)
+        unselected_option.state &= ~QStyle.State_Selected
+        super().paint(painter, unselected_option, index)
+
+        painter.save()
+        painter.setPen(QPen(option.palette.highlight().color(), 2))
+        painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+        painter.restore()
+
+
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     """ここにツールの説明."""
 
@@ -1061,6 +1111,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     max_display_digits = 15
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
+    unbound_row_color = "#7a4660"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -1090,6 +1141,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 表で選択しているセルの (インフルエンス名, 列)。表を作り直したり空にしたりしても選択を保つため、表とは別に持つ
         self.selected_cells = set()
+
+        # 表に並べているインフルエンスのうち、表示しているオブジェクトにバインドされていないもの
+        self.unbound_influences = set()
 
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
@@ -1188,6 +1242,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         obj = self.table_object
         weight_by_name = dict(get_average_weights(obj, self.table_vertex_indices))
+        bound_influences = set(weight_by_name)
         weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
 
         added_influences = set()
@@ -1248,9 +1303,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         else:
             weights.sort(key=lambda x: x[0].lower())
 
+        # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
         digits = self.get_display_digits()
-        rows = [(influence, "%.*f" % (digits, weight)) for influence, weight in weights]
-        self.set_table_rows(nu.get_basename(obj), rows)
+        rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
+        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences)
         self.restore_table_selection()
 
     def restore_table_selection(self):
@@ -1375,6 +1431,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
         self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
+        self.table.setItemDelegate(KeepBackgroundDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
@@ -1760,6 +1817,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """選択頂点で指定したインフルエンスのウェイトを編集し、表を更新する.
 
         頂点を選択していない場合は何もしない。
+        表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
 
         Args:
             mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
@@ -1772,6 +1830,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.update_table()
 
             return
+
+        influences = [influence for influence in influences if influence not in self.unbound_influences]
 
         if not influences:
 
@@ -1854,19 +1914,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         return int(text) if text else self.default_display_digits
 
-    def set_table_rows(self, object_name, rows):
+    def set_table_rows(self, object_name, rows, unbound_influences=()):
         """スプレッドシートの内容を設定する.
 
         1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
         2 行目以降に rows を並べる。rows が空なら空欄の行を 1 行置く。
         1 列目のインフルエンス名は空欄の行も含めて編集できないようにする。
+        2 列目のウェイトも空欄なら編集できないようにする。
         ロックされているインフルエンスの行はグレーにする。
+        表示しているオブジェクトにバインドされていないインフルエンスの行は暗いピンクにする。ロックより優先する。
         セルの選択は解除する。
 
         Args:
             object_name (str): 左上に表示するオブジェクト名
             rows (list[tuple[str, str]]): (インフルエンス名, 平均ウェイト) のリスト
+            unbound_influences (set[str], optional): 表示しているオブジェクトにバインドされていないインフルエンス名. Defaults to ().
         """
+        self.unbound_influences = set(unbound_influences)
+
         # 書き換えたセルの処理 (itemChanged) が内容の設定で呼ばれないようにする
         self.table.blockSignals(True)
         self.table.clearContents()
@@ -1891,11 +1956,27 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         for row_index, (influence, weight) in enumerate(rows, start=1):
             self.table.item(row_index, 0).setText(influence)
-            self.table.setItem(row_index, 1, QTableWidgetItem(weight))
+            weight_item = QTableWidgetItem(weight)
 
-            if is_influence_locked(influence):
-                for column_index in range(self.table.columnCount()):
-                    self.table.item(row_index, column_index).setBackground(QColor(self.locked_row_color))
+            # 空欄のウェイトはバインドされていないか表示するオブジェクトが無いので、編集する値が無い
+            if not weight:
+                weight_item.setFlags(weight_item.flags() & ~Qt.ItemIsEditable)
+
+            self.table.setItem(row_index, 1, weight_item)
+
+            if influence in self.unbound_influences:
+                row_color = self.unbound_row_color
+            elif is_influence_locked(influence):
+                row_color = self.locked_row_color
+            else:
+                continue
+
+            for column_index in range(self.table.columnCount()):
+                self.table.item(row_index, column_index).setBackground(QColor(row_color))
+
+                # バインドされていないことが選択中でも分かるようにする
+                if influence in self.unbound_influences:
+                    self.table.item(row_index, column_index).setData(KEEP_BACKGROUND_ROLE, True)
 
         self.table.blockSignals(False)
 
@@ -1945,12 +2026,23 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         表でインフルエンスを選択していれば、選択しているインフルエンスを対象にした項目を表示する。
         選択していなければ、インフルエンスのロックをすべて解除する項目だけを表示する。
+        表示しているオブジェクトにバインドされていないインフルエンスの行を右クリックしたら、インフルエンスを追加する項目だけを表示する。
 
         Args:
             pos (QPoint): 右クリックした位置。スプレッドシートのビューポート座標
         """
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        clicked_item = self.table.itemAt(pos)
+        clicked_influence_item = self.table.item(clicked_item.row(), 0) if clicked_item and clicked_item.row() > 0 else None
+
+        if clicked_influence_item and clicked_influence_item.text() in self.unbound_influences:
+            add_influence_action = menu.addAction("インフルエンスを追加")
+            add_influence_action.triggered.connect(self.on_add_unbound_influences)
+            menu.popup(self.table.viewport().mapToGlobal(pos))
+
+            return
 
         if not self.get_selected_influences():
             unlock_all_action = menu.addAction("インフルエンスのロックをすべて解除")
@@ -1970,6 +2062,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action = menu.addAction("非選択インフルエンスをロック")
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    @deco.undo_chunk
+    def on_add_unbound_influences(self, *args):
+        """スプレッドシートで選択しているインフルエンスのうちバインドされていないものを、表示しているオブジェクトにウェイト 0 で追加する.
+
+        既存のウェイトは変更しない。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        influences = [influence for influence in self.get_selected_influences() if influence in self.unbound_influences and cmds.objExists(influence)]
+
+        if not influences or self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), influences)
+        self.update_table()
 
     @deco.undo_chunk
     def on_table_cell_double_clicked(self, row, column):
