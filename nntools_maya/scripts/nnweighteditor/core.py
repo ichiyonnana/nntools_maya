@@ -110,6 +110,37 @@ def get_selected_object_and_vertices():
     return obj, vertex_indices
 
 
+def get_selected_objects_and_vertices():
+    """選択しているオブジェクトごとに、選択されている頂点を取得する
+
+    Returns:
+        list[tuple[str, list[int]]]: (オブジェクトのロングネーム, 頂点インデックスのリスト) を選択順に並べたもの。
+            コンポーネントを選択していないオブジェクトの頂点は None
+    """
+    components_by_object = {}
+
+    for selection in cmds.ls(selection=True, long=True):
+        obj = _to_transform(cmds.ls(selection, objectsOnly=True, long=True)[0])
+        components = components_by_object.setdefault(obj, [])
+
+        if "." in selection:
+            components.append(selection)
+
+    result = []
+
+    for obj, components in components_by_object.items():
+        if not components:
+            result.append((obj, None))
+            continue
+
+        # 変換できないコンポーネントだと空になり、cmds.ls に空のリストを渡すと全ノードが返るので避ける
+        converted = cmds.polyListComponentConversion(components, toVertex=True) or []
+        vertices = cmds.ls(converted, flatten=True) if converted else []
+        result.append((obj, sorted(set(int(re.search(r"\[(\d+)\]$", vertex).group(1)) for vertex in vertices))))
+
+    return result
+
+
 def _compile_pattern(pattern):
     """正規表現をコンパイルする。入力途中などで不正な場合は無視する
 
@@ -844,25 +875,48 @@ def _backup_weights(obj):
     return influences, weights
 
 
-def _restore_weights(obj, backup):
-    """_backup_weights で取得したウェイトを全頂点に正規化せずに書き戻す
+def _restore_weights(obj, backup, vertex_indices=None):
+    """_backup_weights で取得したウェイトを正規化せずに書き戻す
+
+    取得した後で追加されたインフルエンスのウェイトは 0 にする。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
+        vertex_indices (list[int], optional): 書き戻す頂点のインデックス。省略時は全頂点. Defaults to None.
     """
-    influences, weights = backup
+    backup_influences, backup_weights = backup
     dp_obj, fn_skin = _get_skin_function_set(obj)
+
+    if vertex_indices is None:
+        vertex_indices = range(om.MFnMesh(dp_obj).numVertices)
+
+    # コンポーネント内の頂点の並びと、書き戻すウェイトの並びを確実に揃えるため昇順にする
+    vertex_indices = sorted(vertex_indices)
+
+    if not vertex_indices:
+
+        return
+
     fn_comp = om.MFnSingleIndexedComponent()
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
-    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+    fn_comp.addElements(vertex_indices)
 
-    slist = om.MSelectionList()
+    influence_dps = fn_skin.influenceObjects()
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    backup_columns = [column_by_path[influence] for influence in backup_influences]
+    backup_count = len(backup_influences)
+    weights = []
 
-    for influence in influences:
-        slist.add(influence)
+    for v in vertex_indices:
+        row = [0.0] * len(influence_dps)
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(slist.getDagPath(i)) for i in range(len(influences))])
+        for i, column in enumerate(backup_columns):
+            row[column] = backup_weights[v * backup_count + i]
+
+        weights.extend(row)
+
+    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
 
     # 元のウェイトがそのまま入るよう、書き戻す間だけ skinCluster の正規化を止める
     normalize_attr = fn_skin.name() + ".normalizeWeights"
@@ -871,13 +925,13 @@ def _restore_weights(obj, backup):
     if normalize_mode != 0:
         cmds.setAttr(normalize_attr, 0)
 
-    fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, weights, normalize=False)
+    fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
 
     if normalize_mode != 0:
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
-def transfer_weight(source, targets):
+def transfer_weight(source, targets, vertex_indices_by_target=None):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
     deformerWeights はオブジェクト空間の位置で対応付けるため、ソースとターゲットをそれぞれルート直下に複製してフリーズし、
@@ -886,10 +940,14 @@ def transfer_weight(source, targets):
     ターゲットがバインド済みなら現在の skinCluster を維持し、ソースのインフルエンスのうち足りないものを追加する。
     未バインドならソースと同じインフルエンスでバインドする。
     ターゲットにだけあるインフルエンスのウェイトは 0 にする。
+    バインド済みのターゲットで転送する頂点を指定していれば、それ以外の頂点は転送前のウェイトに戻す。
+    未バインドのターゲットは、頂点の指定によらず全頂点に転送する。
 
     Args:
         source (str): ウェイトの転送元。skinCluster を持つこと
         targets (list[str]): ウェイトの転送先
+        vertex_indices_by_target (dict[str, list[int]], optional): ターゲットごとの転送する頂点のインデックス。
+            含まれないターゲットと値が None のターゲットは全頂点. Defaults to None.
     """
     source_skincluster = _get_skincluster(source)
 
@@ -956,6 +1014,14 @@ def transfer_weight(source, targets):
                 cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
                 _clear_weights_except(target, target_skincluster, influences)
                 cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
+
+                vertex_indices = (vertex_indices_by_target or {}).get(target)
+
+                if vertex_indices is not None and not is_new_bind:
+                    # インポートは全頂点に入るので、転送しない頂点を転送前のウェイトに戻す
+                    transfer_vertices = set(vertex_indices)
+                    vertex_count = cmds.polyEvaluate(target, vertex=True)
+                    _restore_weights(target, backup, [v for v in range(vertex_count) if v not in transfer_vertices])
 
             except Exception:
                 # このターゲットを転送前の状態に戻す
@@ -2030,7 +2096,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
     @deco.undo_chunk
     def on_paste(self, *args):
-        """Copy したオブジェクトの先頭から選択オブジェクトへウェイトを転送する."""
+        """Copy したオブジェクトの先頭から選択オブジェクトへウェイトを転送する.
+
+        コンポーネントを選択していれば、バインド済みのオブジェクトにはその頂点だけに転送する。未バインドならメッシュ全体に転送する。
+        """
         if not self.copied_objects:
             cmds.warning("Copy されたオブジェクトがありません")
 
@@ -2043,14 +2112,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        targets = cmds.ls(selection=True, objectsOnly=True, long=True)
+        selections = get_selected_objects_and_vertices()
 
-        if not targets:
+        if not selections:
             cmds.warning("転送先のオブジェクトを選択してください")
 
             return
 
-        transfer_weight(source, targets)
+        transfer_weight(source, [obj for obj, _ in selections], dict(selections))
 
     @deco.undo_chunk
     def on_transfer(self, *args):
