@@ -13,12 +13,12 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
     from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
     from PySide6.QtGui import QIntValidator, QColor, QPen
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
     from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
     from PySide2.QtGui import QIntValidator, QColor, QPen
 
@@ -509,7 +509,8 @@ def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights):
         dp_obj (om.MDagPath): メッシュのシェイプの DAG パス
         fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
         vtx_comp (om.MObject): 設定する頂点のコンポーネント
-        influence_indices (om.MIntArray): インフルエンスの論理インデックス。weights の列の順
+        influence_indices (om.MIntArray): インフルエンスの influenceObjects() での並び順の番号。weights の列の順。
+            setWeights は論理インデックスではなくこの番号を受け取るので、論理インデックスが連続していない skinCluster では両者が食い違う
         weights (list[float]): 頂点ごとに influence_indices の順で並べたウェイト
     """
     normalize_attr = fn_skin.name() + ".normalizeWeights"
@@ -706,7 +707,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
         weights[start:start + influence_count] = row
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
+    influence_indices = om.MIntArray(range(len(influence_dps)))
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
@@ -735,7 +736,7 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
     for start in range(0, len(weights), influence_count):
         weights[start:start + influence_count] = modify(weights[start:start + influence_count], locked_columns)
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
+    influence_indices = om.MIntArray(range(len(influence_dps)))
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
@@ -796,6 +797,47 @@ def normalize_weights(obj, vertex_indices):
         vertex_indices (list[int]): 対象の頂点のインデックス
     """
     _modify_vertex_weights(obj, vertex_indices, _normalize_row)
+
+
+def move_weights(obj, vertex_indices, pairs):
+    """指定した頂点で、インフルエンスのウェイトを別のインフルエンスへ移す
+
+    移し元のウェイトは 0 になるが、インフルエンスは skinCluster に残す。
+    複数の組は、移す前のウェイトをもとに同時に移す。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+        pairs (list[tuple[str, str]]): (移し元, 移し先) のインフルエンスのフルパス。どちらも skinCluster のインフルエンスであること
+    """
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    influence_dps = fn_skin.influenceObjects()
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    column_pairs = [(column_by_path[source], column_by_path[target]) for source, target in pairs if source != target]
+
+    if vertex_indices is None:
+        vertex_indices = range(om.MFnMesh(dp_obj).numVertices)
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(sorted(set(vertex_indices)))
+
+    weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+    weights = list(weights)
+
+    for start in range(0, len(weights), influence_count):
+        row = weights[start:start + influence_count]
+        new_row = list(row)
+
+        for source_column, target_column in column_pairs:
+            new_row[source_column] -= row[source_column]
+            new_row[target_column] += row[source_column]
+
+        weights[start:start + influence_count] = new_row
+
+    influence_indices = om.MIntArray(range(len(influence_dps)))
+
+    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
 def _clear_weights_except(obj, skincluster, influences):
@@ -938,7 +980,7 @@ def _restore_weights(obj, backup, vertex_indices=None):
 
         weights.extend(row)
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
+    influence_indices = om.MIntArray(range(len(influence_dps)))
 
     # 元のウェイトがそのまま入るよう、書き戻す間だけ skinCluster の正規化を止める
     normalize_attr = fn_skin.name() + ".normalizeWeights"
@@ -1100,6 +1142,168 @@ class KeepBackgroundDelegate(QStyledItemDelegate):
         painter.setPen(QPen(option.palette.highlight().color(), 2))
         painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
         painter.restore()
+
+
+class ReplaceInfluenceDialog(QDialog):
+    """インフルエンスの置換ダイアログ.
+
+    左に置換前、右に置換後のインフルエンス名を 1 行に 1 つずつ書き、同じ行同士で置換前から置換後へウェイトを移す。
+    インフルエンスは消去しない。
+    """
+
+    def __init__(self, obj, vertex_indices, influences, move_callback, parent=None):
+        """コンストラクタ.
+
+        Args:
+            obj (str): ウェイトを移すメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+            influences (list[str]): 置換前の欄に入れておくインフルエンス名
+            move_callback (function): 入力を確かめた後にウェイトを移す関数。(obj, vertex_indices, (移し元, 移し先) のフルパスのリスト, 追加するインフルエンスのフルパスのリスト) を受け取る
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.obj = obj
+        self.vertex_indices = vertex_indices
+        self.move_callback = move_callback
+
+        self.setWindowTitle("インフルエンスの置換")
+        self.setModal(True)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        margin = round(10 * scale)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(margin, margin, margin, margin)
+
+        self.te_sources = QPlainTextEdit("\n".join(influences))
+        self.te_targets = QPlainTextEdit()
+
+        edit_row = QHBoxLayout()
+
+        for text_edit in (self.te_sources, self.te_targets):
+            text_edit.setLineWrapMode(QPlainTextEdit.NoWrap)
+            text_edit.setMinimumSize(round(160 * scale), round(300 * scale))
+            edit_row.addWidget(text_edit)
+
+        column.addLayout(edit_row)
+
+        # 同じ行同士が対応するので、縦スクロールを左右で揃える
+        self.te_sources.verticalScrollBar().valueChanged.connect(self.te_targets.verticalScrollBar().setValue)
+        self.te_targets.verticalScrollBar().valueChanged.connect(self.te_sources.verticalScrollBar().setValue)
+
+        move_button = QPushButton("ウェイトの移動")
+        move_button.clicked.connect(self.on_move)
+        cancel_button = QPushButton("キャンセル")
+        cancel_button.clicked.connect(self.reject)
+
+        button_row = QHBoxLayout()
+        button_row.addWidget(move_button)
+        button_row.addWidget(cancel_button)
+        column.addLayout(button_row)
+
+    def on_move(self, *args):
+        """入力を確かめてウェイトを移し、ダイアログを閉じる.
+
+        入力に問題があれば行番号を付けて伝え、ダイアログは閉じない。
+        置換後のインフルエンスがバインドされていなければ、インフルエンスとして追加するかを尋ねる。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if not cmds.objExists(self.obj) or not is_skinned_mesh(self.obj):
+            self.show_message("%s に skinCluster がありません" % self.obj, ["OK"])
+
+            return
+
+        bound_paths = cmds.ls(cmds.skinCluster(_get_skincluster(self.obj), q=True, influence=True), long=True)
+        sources = self.te_sources.toPlainText().splitlines()
+        targets = self.te_targets.toPlainText().splitlines()
+        errors = []
+        pairs = []
+        unbound_targets = []
+
+        for line_number in range(1, max(len(sources), len(targets)) + 1):
+            source = sources[line_number - 1].strip() if line_number <= len(sources) else ""
+            target = targets[line_number - 1].strip() if line_number <= len(targets) else ""
+
+            if not source and not target:
+                continue
+
+            if not source:
+                errors.append("%d: 置換前のインフルエンス名がありません" % line_number)
+                continue
+
+            if not target:
+                errors.append("%d: 置換後のインフルエンス名がありません" % line_number)
+                continue
+
+            source_paths = cmds.ls(source, long=True)
+
+            if len(source_paths) != 1:
+                errors.append("%d:%s は存在しません" % (line_number, source))
+                continue
+
+            if source_paths[0] not in bound_paths:
+                errors.append("%d:%s はバインドされていません" % (line_number, source))
+                continue
+
+            target_paths = cmds.ls(target, type="joint", long=True)
+
+            if len(target_paths) != 1:
+                errors.append("%d:%s は存在しません" % (line_number, target))
+                continue
+
+            if target_paths[0] not in bound_paths and target_paths[0] not in unbound_targets:
+                unbound_targets.append(target_paths[0])
+
+            pairs.append((source_paths[0], target_paths[0]))
+
+        if errors:
+            self.show_message("\n".join(errors), ["OK"])
+
+            return
+
+        if not pairs:
+            self.show_message("置換するインフルエンスがありません", ["OK"])
+
+            return
+
+        if unbound_targets:
+            names = "\n".join(nu.get_basename(path) for path in unbound_targets)
+            result = self.show_message("以下のジョイントはバインドされていません。インフルエンスとして追加しますか?\n\n%s" % names, ["追加", "キャンセル"])
+
+            if result != "追加":
+
+                return
+
+        self.move_callback(self.obj, self.vertex_indices, pairs, unbound_targets)
+        self.accept()
+
+    def show_message(self, message, buttons):
+        """このダイアログを親にしたメッセージボックスを表示し、押したボタンの文字列を返す.
+
+        Maya の confirmDialog はメインウィンドウを親にするので、モーダルのこのダイアログより前に出るよう、このダイアログを親にする。
+
+        Args:
+            message (str): 表示するメッセージ
+            buttons (list[str]): ボタンの文字列。先頭が既定のボタン、末尾がウィンドウを閉じたときのボタン
+
+        Returns:
+            str: 押したボタンの文字列
+        """
+        box = QMessageBox(self)
+        box.setWindowTitle(self.windowTitle())
+        box.setText(message)
+        push_buttons = [box.addButton(label, QMessageBox.ActionRole) for label in buttons]
+        box.setDefaultButton(push_buttons[0])
+        box.setEscapeButton(push_buttons[-1])
+
+        # PySide2 には exec が無く exec_ だけがある
+        (box.exec if hasattr(box, "exec") else box.exec_)()
+        clicked = box.clickedButton()
+
+        return clicked.text() if clicked else buttons[-1]
 
 
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
@@ -2061,7 +2265,40 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_selected_action.triggered.connect(self.on_lock_selected_influences)
         lock_unselected_action = menu.addAction("非選択インフルエンスをロック")
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
+        replace_action = menu.addAction("インフルエンスの置換")
+        replace_action.triggered.connect(self.on_replace_influences)
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def on_replace_influences(self, *args):
+        """表示しているオブジェクトで、スプレッドシートで選択しているインフルエンスを置換前に入れたインフルエンスの置換ダイアログを開く.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+            cmds.warning("skinCluster を持つメッシュが表示されていません")
+
+            return
+
+        influences = [influence for influence in self.get_selected_influences() if influence not in self.unbound_influences]
+        dialog = ReplaceInfluenceDialog(self.table_object, self.table_vertex_indices, influences, self.move_influence_weights, self)
+        dialog.show()
+
+    @deco.undo_chunk
+    def move_influence_weights(self, obj, vertex_indices, pairs, influences_to_add):
+        """インフルエンスの置換ダイアログで指定したとおりにウェイトを移し、表を更新する.
+
+        Args:
+            obj (str): ウェイトを移すメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+            pairs (list[tuple[str, str]]): (移し元, 移し先) のインフルエンスのフルパス
+            influences_to_add (list[str]): ウェイトを移す前に skinCluster に追加するインフルエンスのフルパス
+        """
+        if influences_to_add:
+            _add_influences(_get_skincluster(obj), influences_to_add)
+
+        move_weights(obj, vertex_indices, pairs)
+        self.update_table()
 
     @deco.undo_chunk
     def on_add_unbound_influences(self, *args):
