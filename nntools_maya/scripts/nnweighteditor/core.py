@@ -141,11 +141,12 @@ def get_selected_objects_and_vertices():
     return result
 
 
-def _compile_pattern(pattern):
+def _compile_pattern(pattern, case_sensitive):
     """正規表現をコンパイルする。入力途中などで不正な場合は無視する
 
     Args:
         pattern (str): 正規表現
+        case_sensitive (bool): True なら大文字・小文字を区別する
 
     Returns:
         re.Pattern: コンパイルした正規表現。空か不正なら None
@@ -156,7 +157,7 @@ def _compile_pattern(pattern):
 
     try:
 
-        return re.compile(pattern)
+        return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
 
     except re.error:
 
@@ -1087,6 +1088,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table_object = None
         self.table_vertex_indices = None
 
+        # 表で選択しているセルの (インフルエンス名, 列)。表を作り直したり空にしたりしても選択を保つため、表とは別に持つ
+        self.selected_cells = set()
+
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
 
@@ -1128,11 +1132,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         インフルエンスの親・子にチェックがあれば、ウェイトが 0 でないインフルエンスの親・子をウェイトが 0 でも追加する。
         追加したインフルエンスは「追加インフルエンスにも適用」にチェックがある場合だけゼロの非表示の対象になる。
         何も選択していないか、skinCluster を持たないメッシュなどの変形可能なジオメトリを選択していれば表をクリアする。
-        ジョイントなど skinCluster を持ち得ないものを選択していれば、表示しているオブジェクトのまま作り直す。
+        ただし選択しているインフルエンスはウェイトを空欄にして表に残す。
+        ジョイントを選択していれば同様に表をクリアし、シーンで選択しているジョイントと表で選択しているインフルエンスをウェイトを空欄にして表示する。
+        メッシュを選択する前に、編集するインフルエンスを表で選択できるようにするため。
+        ジョイント以外の skinCluster を持ち得ないものを選択していれば、表示しているオブジェクトのまま作り直す。
         表示をロックしている場合は選択によらず表示しているオブジェクトのまま作り直す。
         ただし表示しているオブジェクトの頂点を選択していれば、その頂点の平均にする。
-        作り直しで行が並び替わっても、選択していたインフルエンスを名前で選択し直す。
-        表示をロックしている場合、選択しているインフルエンスはウェイトが 0 でも表から省かない。
+        作り直しで行が並び替わったり、表を空にした後でも、ツール内で保持している選択をインフルエンス名で選択し直す。
+        選択しているインフルエンスは、ウェイトが 0 でもフィルタにマッチしなくても表から省かない。
         肯定フィルタを入力していれば、名前がマッチするものだけを表示する。
         否定フィルタを入力していれば、名前がマッチするものを表示しない。
         追加パターンにマッチする名前のバインド済みジョイントは、フィルタやゼロの非表示によらず表示する。
@@ -1141,9 +1148,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
-        selected_influences = self.get_selected_influences()
-        selected_cells = set((self.table.item(index.row(), 0).text(), index.column()) for index in self.table.selectedIndexes() if index.row() > 0 and self.table.item(index.row(), 0))
+        selected_influences = set(influence for influence, _ in self.selected_cells)
         obj, vertex_indices = get_selected_object_and_vertices()
+        selected_joints = []
 
         if self.cb_lock_table.isChecked() and self.table_object is not None:
             if obj == self.table_object:
@@ -1158,9 +1165,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.table_object = None
             self.table_vertex_indices = None
 
+        elif cmds.objectType(obj, isAType="joint"):
+            self.table_object = None
+            self.table_vertex_indices = None
+            selected_joints = cmds.ls(selection=True, type="joint")
+
         if self.table_object is None or not cmds.objExists(self.table_object):
             self.table_object = None
-            self.set_table_rows("", [])
+
+            # 表示するオブジェクトが無くても、選択しているインフルエンスと選択しているジョイントはウェイトを空欄にして表示する
+            influences = selected_influences | set(selected_joints)
+
+            if self.rb_sort_by_full_path.isChecked():
+                influences = sorted(influences, key=lambda x: (cmds.ls(x, long=True) or [x])[0].lower())
+            else:
+                influences = sorted(influences, key=lambda x: x.lower())
+
+            self.set_table_rows("", [(influence, "") for influence in influences])
+            self.restore_table_selection()
 
             return
 
@@ -1185,11 +1207,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 if children:
                     added_influences.update(cmds.ls(children))
 
-        # 表示していないインフルエンスを編集する状況を避けるため、ロック中は選択しているインフルエンスを必ず表に残す
-        kept_influences = set(selected_influences) if self.cb_lock_table.isChecked() else set()
+        # 表示していないインフルエンスを編集する状況を避けるため、選択しているインフルエンスは必ず表に残す
+        kept_influences = set(selected_influences)
 
         # 追加パターンにマッチするバインド済みジョイントは、フィルタやゼロの非表示によらず常に表示する
-        add_regex = _compile_pattern(self.le_add_pattern.text())
+        case_sensitive = self.cb_case_sensitive.isChecked()
+        add_regex = _compile_pattern(self.le_add_pattern.text(), case_sensitive)
 
         if add_regex:
             bound_joints = cmds.ls(list(weight_by_name), type="joint")
@@ -1199,8 +1222,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         for influence in added_influences | kept_influences:
             weight_by_name.setdefault(influence, 0.0)
 
-        include_regex = _compile_pattern(self.le_include_pattern.text())
-        exclude_regex = _compile_pattern(self.le_exclude_pattern.text())
+        include_regex = _compile_pattern(self.le_include_pattern.text(), case_sensitive)
+        exclude_regex = _compile_pattern(self.le_exclude_pattern.text(), case_sensitive)
         hide_zero = self.cb_hide_zero.isChecked()
         apply_to_added = self.cb_apply_to_added_influences.isChecked()
         weights = []
@@ -1228,6 +1251,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         digits = self.get_display_digits()
         rows = [(influence, "%.*f" % (digits, weight)) for influence, weight in weights]
         self.set_table_rows(nu.get_basename(obj), rows)
+        self.restore_table_selection()
+
+    def restore_table_selection(self):
+        """ツール内で保持している選択を、スプレッドシートのセルにインフルエンス名で選択し直す."""
+        # 選択し直しで on_table_selection_changed が呼ばれないようにする
+        self.table.blockSignals(True)
 
         for row_index in range(1, self.table.rowCount()):
             influence = self.table.item(row_index, 0).text()
@@ -1236,8 +1265,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 continue
 
             for column_index in range(self.table.columnCount()):
-                if (influence, column_index) in selected_cells:
+                if (influence, column_index) in self.selected_cells:
                     self.table.item(row_index, column_index).setSelected(True)
+
+        self.table.blockSignals(False)
 
     def layout(self):
         """UI レイアウト."""
@@ -1308,6 +1339,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         display_grid.addWidget(self.cb_hide_zero, 1, 0)
         display_grid.addWidget(self.cb_apply_to_added_influences, 1, 1, 1, 2)
         display_grid.addWidget(self.cb_lock_table, 2, 0)
+
+        self.cb_case_sensitive = QCheckBox("正規表現で大文字・小文字を区別")
+        self.cb_case_sensitive.toggled.connect(self.update_table)
+        display_grid.addWidget(self.cb_case_sensitive, 2, 1, 1, 2)
         column.addLayout(display_grid)
 
         self.le_include_pattern = QLineEdit()
@@ -1340,6 +1375,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
         self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
+        self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
         frame = self.table.frameWidth() * 2
@@ -1455,6 +1491,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         return {
             "hide_zero": self.cb_hide_zero,
             "apply_to_added_influences": self.cb_apply_to_added_influences,
+            "case_sensitive": self.cb_case_sensitive,
             "influence_parent": self.cb_influence_parent,
             "influence_child": self.cb_influence_child,
             "deform_influence": self.cb_deform_influence,
@@ -1873,6 +1910,35 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         rows = sorted(set(index.row() for index in self.table.selectedIndexes() if index.row() > 0))
 
         return [self.table.item(row, 0).text() for row in rows if self.table.item(row, 0) and self.table.item(row, 0).text()]
+
+    def on_table_selection_changed(self):
+        """スプレッドシートの選択をツール内で保持する選択に反映する.
+
+        選択を外したインフルエンスは、ウェイトが 0 などで表から消える場合があるので表を作り直す。
+        """
+        selected_cells = set()
+
+        for index in self.table.selectedIndexes():
+            item = self.table.item(index.row(), 0)
+
+            if index.row() > 0 and item and item.text():
+                selected_cells.add((item.text(), index.column()))
+
+        deselected_influences = set(influence for influence, _ in self.selected_cells) - set(influence for influence, _ in selected_cells)
+        self.selected_cells = selected_cells
+
+        if deselected_influences:
+            QTimer.singleShot(0, self.update_table_after_mouse_release)
+
+    def update_table_after_mouse_release(self):
+        """マウスのボタンを離してから表を作り直す."""
+        # ドラッグで範囲選択している途中に表を作り直すと選択操作が途切れるので、離すまで待つ
+        if QApplication.mouseButtons() != Qt.NoButton:
+            QTimer.singleShot(50, self.update_table_after_mouse_release)
+
+            return
+
+        self.update_table()
 
     def on_table_context_menu(self, pos):
         """スプレッドシートのコンテキストメニューを表示する.
