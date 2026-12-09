@@ -14,13 +14,13 @@ import maya.OpenMayaUI as omui
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
     from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
-    from PySide6.QtCore import Qt, QSettings, QTimer
-    from PySide6.QtGui import QIntValidator
+    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
+    from PySide6.QtGui import QIntValidator, QColor
 else:
     from shiboken2 import wrapInstance
     from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
-    from PySide2.QtCore import Qt, QSettings, QTimer
-    from PySide2.QtGui import QIntValidator
+    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
+    from PySide2.QtGui import QIntValidator, QColor
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -729,19 +729,90 @@ def _duplicate_to_world(obj):
     """
     duplicated = cmds.duplicate(obj)[0]
 
-    # 子のトランスフォームと skinCluster が使っていた Orig などの中間シェイプは不要
-    children = cmds.listRelatives(duplicated, children=True, type="transform", fullPath=True) or []
-    intermediates = cmds.ls(cmds.listRelatives(duplicated, shapes=True, fullPath=True) or [], intermediateObjects=True, long=True)
+    # ペアレント変更で名前が変わっても失敗時に削除できるよう UUID で追跡する
+    duplicated_uuid = cmds.ls(duplicated, uuid=True)[0]
 
-    if children + intermediates:
-        cmds.delete(children + intermediates)
+    try:
+        # 子のトランスフォームと skinCluster が使っていた Orig などの中間シェイプは不要
+        children = cmds.listRelatives(duplicated, children=True, type="transform", fullPath=True) or []
+        intermediates = cmds.ls(cmds.listRelatives(duplicated, shapes=True, fullPath=True) or [], intermediateObjects=True, long=True)
 
-    if cmds.listRelatives(duplicated, parent=True):
-        duplicated = cmds.parent(duplicated, world=True)[0]
+        if children + intermediates:
+            cmds.delete(children + intermediates)
 
-    cmds.makeIdentity(duplicated, apply=True, translate=True, rotate=True, scale=True)
+        if cmds.listRelatives(duplicated, parent=True):
+            duplicated = cmds.parent(duplicated, world=True)[0]
+
+        # 複製元でロックされていたアトリビュートは複製でもロックされたままでフリーズできない
+        for attr in ("translate", "rotate", "scale"):
+            cmds.setAttr(duplicated + "." + attr, lock=False)
+
+            for axis in "XYZ":
+                cmds.setAttr(duplicated + "." + attr + axis, lock=False)
+
+        cmds.makeIdentity(duplicated, apply=True, translate=True, rotate=True, scale=True)
+
+    except Exception:
+        remaining = cmds.ls(duplicated_uuid, long=True)
+
+        if remaining:
+            cmds.delete(remaining)
+
+        raise
 
     return duplicated
+
+
+def _backup_weights(obj):
+    """全頂点のウェイトを、元に戻すために取得する
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+
+    Returns:
+        tuple[list[str], om.MDoubleArray]: (インフルエンスのフルパス, 頂点ごとにインフルエンスの順で並べたウェイト)
+    """
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+    weights, _ = fn_skin.getWeights(dp_obj, vtx_comp)
+    influences = [dp.fullPathName() for dp in fn_skin.influenceObjects()]
+
+    return influences, weights
+
+
+def _restore_weights(obj, backup):
+    """_backup_weights で取得したウェイトを全頂点に正規化せずに書き戻す
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
+    """
+    influences, weights = backup
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+
+    slist = om.MSelectionList()
+
+    for influence in influences:
+        slist.add(influence)
+
+    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(slist.getDagPath(i)) for i in range(len(influences))])
+
+    # 元のウェイトがそのまま入るよう、書き戻す間だけ skinCluster の正規化を止める
+    normalize_attr = fn_skin.name() + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, weights, normalize=False)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
 
 
 def transfer_weight(source, targets):
@@ -804,20 +875,49 @@ def transfer_weight(source, targets):
                 cmds.delete(duplicated)
 
             target_skincluster = _get_skincluster(target)
+            is_new_bind = not target_skincluster
+            backup = None if is_new_bind else _backup_weights(target)
+            original_shapes = cmds.listRelatives(target, shapes=True, fullPath=True) or []
+            missing = []
 
-            if target_skincluster:
-                target_influences = cmds.skinCluster(target_skincluster, q=True, influence=True)
-                missing = nu.list_diff(influences, target_influences)
+            try:
+                if target_skincluster:
+                    target_influences = cmds.skinCluster(target_skincluster, q=True, influence=True)
+                    missing = nu.list_diff(influences, target_influences)
 
-                if missing:
-                    cmds.skinCluster(target_skincluster, e=True, addInfluence=missing, weight=0)
+                    if missing:
+                        cmds.skinCluster(target_skincluster, e=True, addInfluence=missing, weight=0)
 
-            else:
-                target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
+                else:
+                    target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-            cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
-            _clear_weights_except(target, target_skincluster, influences)
-            cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
+                cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
+                _clear_weights_except(target, target_skincluster, influences)
+                cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
+
+            except Exception:
+                # このターゲットを転送前の状態に戻す
+                if is_new_bind:
+                    created_skincluster = _get_skincluster(target)
+
+                    if created_skincluster:
+                        cmds.skinCluster(created_skincluster, e=True, unbind=True)
+
+                    # アンバインドしてもバインド時に作られた Orig シェイプは残る
+                    created_shapes = nu.list_diff(cmds.listRelatives(target, shapes=True, fullPath=True) or [], original_shapes)
+
+                    if created_shapes:
+                        cmds.delete(created_shapes)
+
+                else:
+                    added = [influence for influence in missing if influence in cmds.skinCluster(target_skincluster, q=True, influence=True)]
+
+                    if added:
+                        cmds.skinCluster(target_skincluster, e=True, removeInfluence=added)
+
+                    _restore_weights(target, backup)
+
+                raise
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -830,6 +930,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     edit_values = (0.0, 0.01, 0.05, 0.1, 0.5, 1.0)
     default_display_digits = 7
     max_display_digits = 15
+    header_row_color = "#4e7193"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -863,6 +964,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 設定を UI に反映している間は変更による保存をしない
         self.is_applying_settings = False
 
+        # 列幅をプログラムから変えている間は、列幅の変更による 2 列目の調整をしない
+        self.is_adjusting_columns = False
+
     def create(self):
         """ウィンドウの作成と表示."""
         # resize で resizeEvent が保存値を上書きする前に読んでおく
@@ -872,17 +976,17 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.load_settings()
         self.connect_save_settings()
 
-        # 縦方向だけサイズを変えられるようにし、初期サイズは最小サイズにする
-        minimum_size = self.minimumSizeHint()
-        self.setFixedWidth(self.sizeHint().width())
-        self.reset_button.setFixedWidth(self.width() // 3)
-        self.setMinimumHeight(minimum_size.height())
-        self.resize(self.width(), minimum_size.height())
+        # 初期サイズは幅が推奨サイズ、高さが最小サイズ
+        self.resize(self.sizeHint().width(), self.minimumSizeHint().height())
 
         if geometry:
             self.restoreGeometry(geometry)
 
         self.show()
+
+        half_width = self.table.viewport().width() // 2
+        self.table.setColumnWidth(0, half_width)
+        self.table.setColumnWidth(1, self.table.viewport().width() - half_width)
 
         # ウィンドウを親にしてウィンドウと一緒に破棄されるようにする
         cmds.scriptJob(event=["SelectionChanged", self.update_table], parent=window_name)
@@ -1024,20 +1128,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         sort_group.addButton(self.rb_sort_by_weight)
         sort_group.addButton(self.rb_sort_by_name)
 
-        sort_row = QHBoxLayout()
-        sort_row.setSpacing(spacing)
-        sort_row.addWidget(self.rb_sort_by_weight)
-        sort_row.addWidget(self.rb_sort_by_name)
-        column.addLayout(sort_row)
-
         self.cb_hide_zero = QCheckBox("ゼロを非表示")
         self.cb_apply_to_added_influences = QCheckBox("追加インフルエンスにも適用")
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(spacing)
-        filter_row.addWidget(self.cb_hide_zero)
-        filter_row.addWidget(self.cb_apply_to_added_influences)
-        column.addLayout(filter_row)
 
         # toggled は切り替えで 2 つのボタンから発行されるので、クリックした方だけが発行する clicked を使う
         self.rb_sort_by_name.clicked.connect(self.update_table)
@@ -1052,17 +1144,32 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
-        lock_row = QHBoxLayout()
-        lock_row.setSpacing(spacing)
-        lock_row.addWidget(self.cb_lock_table)
-        lock_row.addWidget(QLabel("表示桁"))
-        lock_row.addWidget(self.le_display_digits)
-        lock_row.addStretch()
-        column.addLayout(lock_row)
+        display_digits_row = QHBoxLayout()
+        display_digits_row.setSpacing(spacing)
+        display_digits_row.addWidget(QLabel("表示桁"))
+        display_digits_row.addWidget(self.le_display_digits)
+        display_digits_row.addStretch()
+
+        # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
+        display_grid = QGridLayout()
+        display_grid.setSpacing(spacing)
+        display_grid.setColumnStretch(0, 1)
+        display_grid.setColumnStretch(1, 1)
+        display_grid.addWidget(self.rb_sort_by_weight, 0, 0)
+        display_grid.addWidget(self.rb_sort_by_name, 0, 1)
+        display_grid.addWidget(self.cb_hide_zero, 1, 0)
+        display_grid.addWidget(self.cb_apply_to_added_influences, 1, 1)
+        display_grid.addWidget(self.cb_lock_table, 2, 0)
+        column.addLayout(display_grid)
 
         self.table = QTableWidget(0, 2)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+
+        # 2 列目の右端をドラッグすると合計の幅が変わるので、幅は 1 列目に合わせて変えるだけにする
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.table.installEventFilter(self)
+        self.table.horizontalHeader().sectionResized.connect(self.on_column_resized)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
@@ -1178,6 +1285,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.reset_button.clicked.connect(self.on_reset_ui)
 
         reset_row = QHBoxLayout()
+        reset_row.addLayout(display_digits_row)
         reset_row.addStretch()
         reset_row.addWidget(self.reset_button)
         column.addLayout(reset_row)
@@ -1555,7 +1663,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def set_table_rows(self, object_name, rows):
         """スプレッドシートの内容を設定する.
 
-        1 行目は見出しで、左上にオブジェクト名、右に "ウェイト" を置き、編集できないようにする。
+        1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
         2 行目以降に rows を並べる。rows が空なら空欄の行を 1 行置く。
         1 列目のインフルエンス名は空欄の行も含めて編集できないようにする。
         セルの選択は解除する。
@@ -1572,9 +1680,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.clearSelection()
         self.table.setRowCount(1 + max(len(rows), 1))
 
-        for column_index, text in enumerate((object_name, "ウェイト")):
+        for column_index, text in enumerate((object_name, "")):
             item = QTableWidgetItem(text)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            item.setBackground(QColor(self.header_row_color))
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
             self.table.setItem(0, column_index, item)
 
         for row_index in range(1, self.table.rowCount()):
@@ -1710,7 +1822,50 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             event (QResizeEvent): リサイズイベント
         """
         super(NN_ToolWindow, self).resizeEvent(event)
+        self.reset_button.setFixedWidth(self.width() // 3)
         self.settings.setValue("geometry", self.saveGeometry())
+
+    def eventFilter(self, watched, event):
+        """スプレッドシートの幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+
+        Args:
+            watched (QObject): イベントの送り先
+            event (QEvent): イベント
+
+        Returns:
+            bool: イベントを処理済みにするなら True
+        """
+        if watched is self.table and event.type() == QEvent.Resize and event.oldSize().width() >= 0:
+            delta = event.size().width() - event.oldSize().width()
+
+            # この時点ではビューポートの幅が古いので、on_column_resized で 2 列目を合わせない
+            self.is_adjusting_columns = True
+            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), self.table.columnWidth(0) + delta))
+            self.is_adjusting_columns = False
+
+        return super(NN_ToolWindow, self).eventFilter(watched, event)
+
+    def on_column_resized(self, index, old_size, new_size):
+        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減する.
+
+        2 列目が最小幅になるところまでしか 1 列目を広げない。
+
+        Args:
+            index (int): 幅が変わった列
+            old_size (int): 変わる前の幅
+            new_size (int): 変わった後の幅
+        """
+        if index != 0 or self.is_adjusting_columns:
+
+            return
+
+        viewport_width = self.table.viewport().width()
+        minimum_width = self.table.horizontalHeader().minimumSectionSize()
+
+        self.is_adjusting_columns = True
+        self.table.setColumnWidth(0, min(new_size, viewport_width - minimum_width))
+        self.table.setColumnWidth(1, viewport_width - self.table.columnWidth(0))
+        self.is_adjusting_columns = False
 
     def on_copy(self, *args):
         """選択オブジェクトをウェイトの転送元として保存する."""
