@@ -144,6 +144,36 @@ def is_skinned_mesh(obj):
     return bool(cmds.listRelatives(obj, shapes=True, type="mesh")) and _get_skincluster(obj) is not None
 
 
+def is_influence_locked(influence):
+    """インフルエンスのウェイトがロックされていれば True を返す
+
+    ロックはインフルエンスの lockInfluenceWeights なので、そのインフルエンスを使うすべての skinCluster で共通になる。
+
+    Args:
+        influence (str): インフルエンス名
+
+    Returns:
+        bool: lockInfluenceWeights が有効なら True。アトリビュートが無ければ False
+    """
+    attr = influence + ".lockInfluenceWeights"
+
+    return cmds.objExists(attr) and cmds.getAttr(attr)
+
+
+def set_influences_locked(influences, locked):
+    """インフルエンスのウェイトのロックを設定する
+
+    Args:
+        influences (list[str]): インフルエンス名
+        locked (bool): True ならロック、False なら解除
+    """
+    for influence in influences:
+        attr = influence + ".lockInfluenceWeights"
+
+        if cmds.objExists(attr):
+            cmds.setAttr(attr, locked)
+
+
 def _get_skin_function_set(obj):
     """メッシュのシェイプの DAG パスと skinCluster の関数セットを取得する
 
@@ -482,21 +512,31 @@ def _round_half_up(value):
     return float(decimal.Decimal(repr(value)).quantize(quantum, rounding=decimal.ROUND_HALF_UP))
 
 
-def _round_weights(row, normalize):
+def _round_weights(row, normalize, locked_columns):
     """1 頂点分のウェイトを ROUND_DIGITS 桁に四捨五入する
+
+    ロックされているインフルエンスのウェイトは変えない。
 
     Args:
         row (list[float]): 1 頂点分のウェイト
         normalize (bool): True なら丸めで生じた合計の 1.0 とのずれを最大のウェイトに足す
+        locked_columns (set[int]): ロックされているインフルエンスの列
 
     Returns:
         list[float]: 丸めたウェイト
     """
-    row = [_round_half_up(w) for w in row]
+    row = [w if c in locked_columns else _round_half_up(w) for c, w in enumerate(row)]
+    unlocked_columns = [c for c in range(len(row)) if c not in locked_columns]
 
-    if normalize and row:
-        largest = row.index(max(row))
-        row[largest] = _round_half_up(row[largest] + 1.0 - sum(row))
+    if normalize and unlocked_columns:
+        largest = max(unlocked_columns, key=lambda c: row[c])
+        adjusted = row[largest] + 1.0 - sum(row)
+
+        # ロックされたウェイトが丸められていなければ、ずれも丸めた桁に収まらない
+        if sum(row[c] for c in locked_columns) == 0.0:
+            adjusted = _round_half_up(adjusted)
+
+        row[largest] = adjusted
 
     return row
 
@@ -509,6 +549,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     1.0 未満の場合は残りを編集対象以外に現在の比率で配分する。
     正規化対象が親のみなら、増減分を各インフルエンスの親（最も近い祖先のジョイント）とやり取りし、親のウェイトが 0 になったらそれ以上増やさない。
     skinCluster に無いインフルエンスと親は追加する。
+    ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
+    親のみで親がロックされているインフルエンスは編集しない。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -523,19 +565,25 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         bool: 親のウェイトが足りずに増やせなかった頂点があれば True
     """
     skincluster = _get_skincluster(obj)
-    influence_paths = cmds.ls(influences, long=True)
+    influence_paths = [path for path in cmds.ls(influences, long=True) if not is_influence_locked(path)]
     parent_by_influence = {}
 
     if normalize_mode == NORMALIZE_PARENT:
         for path in influence_paths:
             ancestors = _get_ancestor_joints(path)
 
-            if ancestors:
-                parent_by_influence[path] = ancestors[0]
-            else:
+            if not ancestors:
                 cmds.warning("%s に親のジョイントが無いため編集しません" % path)
+            elif is_influence_locked(ancestors[0]):
+                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, ancestors[0]))
+            else:
+                parent_by_influence[path] = ancestors[0]
 
         influence_paths = list(parent_by_influence)
+
+    if not influence_paths:
+
+        return False
 
     bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
     missing = [path for path in dict.fromkeys(influence_paths + list(parent_by_influence.values())) if path not in bound_paths]
@@ -555,7 +603,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
     weights = list(weights)
-    other_columns = [c for c in range(influence_count) if c not in target_columns]
+    locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
+    other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
     limited = False
 
     for v in range(len(vertex_indices)):
@@ -566,16 +615,22 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
             other_sum = sum(row[c] for c in other_columns)
+            available = 1.0 - sum(row[c] for c in locked_columns)
 
-            if target_sum >= 1.0 or other_sum == 0.0:
-                # 編集対象以外に配分できないので編集対象だけで 1.0 にする
+            # ロックされたウェイトだけで 1.0 に達していれば配分できる分が無い
+            if available <= 0.0:
+                continue
+
+            if target_sum >= available or other_sum == 0.0:
+                # 編集対象以外に配分できないので編集対象だけで残りを埋める
                 if target_sum == 0.0:
                     continue
 
-                row = [new_values[c] / target_sum if c in new_values else 0.0 for c in range(influence_count)]
+                scale = available / target_sum
+                row = [new_values[c] * scale if c in new_values else row[c] if c in locked_columns else 0.0 for c in range(influence_count)]
             else:
-                scale = (1.0 - target_sum) / other_sum
-                row = [new_values[c] if c in new_values else row[c] * scale for c in range(influence_count)]
+                scale = (available - target_sum) / other_sum
+                row = [new_values[c] if c in new_values else row[c] if c in locked_columns else row[c] * scale for c in range(influence_count)]
 
         elif normalize_mode == NORMALIZE_PARENT:
             for c in target_columns:
@@ -594,7 +649,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 row[c] = new_values[c]
 
         if round_weights:
-            row = _round_weights(row, normalize_mode != NORMALIZE_NONE)
+            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns)
 
         weights[start:start + influence_count] = row
 
@@ -611,10 +666,11 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int]): 書き換える頂点のインデックス
-        modify (function): 1 頂点分のウェイトのリストを受け取り、書き換えたリストを返す関数
+        modify (function): 1 頂点分のウェイトのリストと、ロックされているインフルエンスの列の集合を受け取り、書き換えたリストを返す関数
     """
     dp_obj, fn_skin = _get_skin_function_set(obj)
     influence_dps = fn_skin.influenceObjects()
+    locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
 
     fn_comp = om.MFnSingleIndexedComponent()
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
@@ -624,29 +680,34 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
     weights = list(weights)
 
     for start in range(0, len(weights), influence_count):
-        weights[start:start + influence_count] = modify(weights[start:start + influence_count])
+        weights[start:start + influence_count] = modify(weights[start:start + influence_count], locked_columns)
 
     influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
-def _normalize_row(row):
+def _normalize_row(row, locked_columns):
     """1 頂点分のウェイトを合計が 1.0 になるよう割る。合計が 0 ならそのまま
+
+    ロックされているインフルエンスのウェイトは変えず、残りを 1.0 からロックされたウェイトを引いた値に合わせる。
 
     Args:
         row (list[float]): 1 頂点分のウェイト
+        locked_columns (set[int]): ロックされているインフルエンスの列
 
     Returns:
         list[float]: 正規化したウェイト
     """
-    total = sum(row)
+    total = sum(w for c, w in enumerate(row) if c not in locked_columns)
 
     if total == 0.0:
 
         return row
 
-    return [w / total for w in row]
+    scale = max(0.0, 1.0 - sum(row[c] for c in locked_columns)) / total
+
+    return [w if c in locked_columns else w * scale for c, w in enumerate(row)]
 
 
 def prune_weights(obj, vertex_indices, normalize):
@@ -657,18 +718,19 @@ def prune_weights(obj, vertex_indices, normalize):
         vertex_indices (list[int]): 対象の頂点のインデックス
         normalize (bool): True なら 0 にした後で正規化する
     """
-    def prune(row):
+    def prune(row, locked_columns):
         """1 頂点分のウェイトを Prune する
 
         Args:
             row (list[float]): 1 頂点分のウェイト
+            locked_columns (set[int]): ロックされているインフルエンスの列。Prune しない
 
         Returns:
             list[float]: Prune したウェイト
         """
-        row = [0.0 if w < PRUNE_THRESHOLD else w for w in row]
+        row = [0.0 if w < PRUNE_THRESHOLD and c not in locked_columns else w for c, w in enumerate(row)]
 
-        return _normalize_row(row) if normalize else row
+        return _normalize_row(row, locked_columns) if normalize else row
 
     _modify_vertex_weights(obj, vertex_indices, prune)
 
@@ -931,6 +993,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     default_display_digits = 7
     max_display_digits = 15
     header_row_color = "#4e7193"
+    locked_row_color = "#666666"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -1012,6 +1075,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             *args: Qt のシグナルから渡される引数。使わない
         """
         selected_influences = self.get_selected_influences()
+        selected_cells = set((self.table.item(index.row(), 0).text(), index.column()) for index in self.table.selectedIndexes() if index.row() > 0 and self.table.item(index.row(), 0))
         obj, vertex_indices = get_selected_object_and_vertices()
 
         if self.cb_lock_table.isChecked() and self.table_object is not None:
@@ -1093,8 +1157,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.set_table_rows(nu.get_basename(obj), rows)
 
         for row_index in range(1, self.table.rowCount()):
-            if self.table.item(row_index, 0).text() in selected_influences:
-                self.table.item(row_index, 0).setSelected(True)
+            influence = self.table.item(row_index, 0).text()
+
+            if not influence:
+                continue
+
+            for column_index in range(self.table.columnCount()):
+                if (influence, column_index) in selected_cells:
+                    self.table.item(row_index, column_index).setSelected(True)
 
     def layout(self):
         """UI レイアウト."""
@@ -1173,6 +1243,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
+        self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
         frame = self.table.frameWidth() * 2
@@ -1537,6 +1608,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_table_item_changed(self, item):
         """スプレッドシートのウェイトのセルを書き換えたら、その値で Set する.
 
+        書き換えたセルの行が表の選択に含まれていれば、選択しているすべてのインフルエンスにその値を Set する。
         正規化対象と編集後の Round は UI に従う。
 
         Args:
@@ -1554,9 +1626,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         except ValueError:
             value = None
 
+        selected_influences = self.get_selected_influences()
+        influences = selected_influences if influence in selected_influences else [influence]
+
         # シグナルの処理中に表を作り直すと書き換え中のセルが消えるので、処理を後回しにする
         if influence and value is not None:
-            QTimer.singleShot(0, lambda: self.apply_edit(EDIT_SET, value, [influence]))
+            QTimer.singleShot(0, lambda: self.apply_edit(EDIT_SET, value, influences))
         else:
             QTimer.singleShot(0, self.update_table)
 
@@ -1579,7 +1654,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             return
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1666,6 +1740,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
         2 行目以降に rows を並べる。rows が空なら空欄の行を 1 行置く。
         1 列目のインフルエンス名は空欄の行も含めて編集できないようにする。
+        ロックされているインフルエンスの行はグレーにする。
         セルの選択は解除する。
 
         Args:
@@ -1698,33 +1773,118 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.table.item(row_index, 0).setText(influence)
             self.table.setItem(row_index, 1, QTableWidgetItem(weight))
 
+            if is_influence_locked(influence):
+                for column_index in range(self.table.columnCount()):
+                    self.table.item(row_index, column_index).setBackground(QColor(self.locked_row_color))
+
         self.table.blockSignals(False)
 
     def get_selected_influences(self):
-        """スプレッドシートで選択しているインフルエンス名のセルの文字列を取得する.
+        """スプレッドシートで選択しているセルの行のインフルエンス名を取得する.
+
+        インフルエンス名のセルとウェイト値のセルのどちらを選択していても、その行のインフルエンスとする。
 
         Returns:
             list[str]: 選択しているインフルエンス名。見出し行と空欄は含まない
         """
-        rows = sorted(set(index.row() for index in self.table.selectedIndexes() if index.column() == 0 and index.row() > 0))
+        rows = sorted(set(index.row() for index in self.table.selectedIndexes() if index.row() > 0))
 
         return [self.table.item(row, 0).text() for row in rows if self.table.item(row, 0) and self.table.item(row, 0).text()]
 
     def on_table_context_menu(self, pos):
         """スプレッドシートのコンテキストメニューを表示する.
 
+        表でインフルエンスを選択していれば、選択しているインフルエンスを対象にした項目を表示する。
+        選択していなければ、インフルエンスのロックをすべて解除する項目だけを表示する。
+
         Args:
             pos (QPoint): 右クリックした位置。スプレッドシートのビューポート座標
         """
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        if not self.get_selected_influences():
+            unlock_all_action = menu.addAction("インフルエンスのロックをすべて解除")
+            unlock_all_action.triggered.connect(self.on_unlock_all_influences)
+            menu.popup(self.table.viewport().mapToGlobal(pos))
+
+            return
+
         select_action = menu.addAction("ジョイントを選択")
         select_action.triggered.connect(self.on_select_influences)
         select_vertices_action = menu.addAction("影響頂点を選択")
         select_vertices_action.triggered.connect(self.on_select_influenced_vertices)
         zero_unselected_action = menu.addAction("非選択頂点を0にする")
         zero_unselected_action.triggered.connect(self.on_zero_unselected_vertices)
+        lock_selected_action = menu.addAction("選択インフルエンスをロック")
+        lock_selected_action.triggered.connect(self.on_lock_selected_influences)
+        lock_unselected_action = menu.addAction("非選択インフルエンスをロック")
+        lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    @deco.undo_chunk
+    def on_table_cell_double_clicked(self, row, column):
+        """インフルエンス名のセルをダブルクリックしたら、そのインフルエンスのロックを切り替える.
+
+        Args:
+            row (int): ダブルクリックしたセルの行
+            column (int): ダブルクリックしたセルの列
+        """
+        item = self.table.item(row, 0)
+
+        if column != 0 or row == 0 or not item or not item.text():
+
+            return
+
+        set_influences_locked([item.text()], not is_influence_locked(item.text()))
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_lock_selected_influences(self, *args):
+        """スプレッドシートで選択しているインフルエンスをロックする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        set_influences_locked(self.get_selected_influences(), True)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_lock_unselected_influences(self, *args):
+        """表示しているオブジェクトのインフルエンスのうち、スプレッドシートで選択していないものをすべてロックする.
+
+        表に表示していないインフルエンスもロックする。選択しているインフルエンスはロックを解除する。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        selected_influences = self.get_selected_influences()
+        selected_paths = cmds.ls(selected_influences, long=True)
+        influences = cmds.skinCluster(_get_skincluster(self.table_object), q=True, influence=True)
+        unselected_influences = [influence for influence in influences if cmds.ls(influence, long=True)[0] not in selected_paths]
+
+        set_influences_locked(unselected_influences, True)
+        set_influences_locked(selected_influences, False)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_unlock_all_influences(self, *args):
+        """シーンのすべての skinCluster のインフルエンスのロックを解除する.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        influences = set()
+
+        for skincluster in cmds.ls(type="skinCluster"):
+            influences.update(cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True))
+
+        set_influences_locked(sorted(influences), False)
+        self.update_table()
 
     def on_select_influences(self, *args):
         """スプレッドシートで選択しているインフルエンスをシーンで選択する.
@@ -1735,7 +1895,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = [influence for influence in self.get_selected_influences() if cmds.objExists(influence)]
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1752,7 +1911,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = self.get_selected_influences()
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1790,7 +1948,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = self.get_selected_influences()
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
