@@ -29,6 +29,13 @@ class SnapshotState(om.MPxCommand):
         self.to_store_smooths = False
         self.to_store_weights = False
 
+        # 保存したデータ。キーはオブジェクト名
+        self.normals = {}
+        self.positions = {}
+        self.colors = {}
+        self.smooths = {}
+        self.weights = {}
+
     def doIt(self, args):
         """実行時の処理"""
         # 引数の解析
@@ -43,16 +50,16 @@ class SnapshotState(om.MPxCommand):
 
             if self.to_store_smooths or self.to_store_normals:
                 all_edge_ids = range(fn_mesh.numEdges)
-                self.smooths = [fn_mesh.isEdgeSmooth(ei) for ei in all_edge_ids]
+                self.smooths[target] = [fn_mesh.isEdgeSmooth(ei) for ei in all_edge_ids]
 
             if self.to_store_normals:
-                self.normals = fn_mesh.getNormals()
+                self.normals[target] = fn_mesh.getNormals()
 
             if self.to_store_positions:
-                self.positions = fn_mesh.getPoints()
+                self.positions[target] = fn_mesh.getPoints()
 
             if self.to_store_colors:
-                self.colors = fn_mesh.getFaceVertexColors()
+                self.colors[target] = fn_mesh.getFaceVertexColors()
 
             if self.to_store_weights:
                 slist = om.MGlobal.getSelectionListByName(target)
@@ -63,7 +70,7 @@ class SnapshotState(om.MPxCommand):
                 dg_skincluster = om.MGlobal.getSelectionListByName(skin_cluster).getDependNode(0)
                 fn_skin = oma.MFnSkinCluster(dg_skincluster)
 
-                self.weights = fn_skin.getWeights(dp_obj, om.MObject.kNullObj)[0]
+                self.weights[target] = fn_skin.getWeights(dp_obj, om.MObject.kNullObj)[0]
 
     def parseArguments(self, args):
         """引数の解析"""
@@ -106,13 +113,13 @@ class SnapshotState(om.MPxCommand):
 
             if self.to_store_smooths or self.to_store_normals:
                 all_edge_ids = range(fn_mesh.numEdges)
-                fn_mesh.setEdgeSmoothings(all_edge_ids, self.smooths)
+                fn_mesh.setEdgeSmoothings(all_edge_ids, self.smooths[target])
 
             if self.to_store_normals:
-                fn_mesh.setNormals(self.normals)
+                fn_mesh.setNormals(self.normals[target])
 
             if self.to_store_positions:
-                fn_mesh.setPoints(self.positions)
+                fn_mesh.setPoints(self.positions[target])
 
             if self.to_store_colors:
                 face_indices = om.MIntArray()
@@ -124,7 +131,7 @@ class SnapshotState(om.MPxCommand):
                         face_indices.append(i)
                         vertex_indices.append(j)
 
-                fn_mesh.setFaceVertexColors(self.colors, face_indices, vertex_indices)
+                fn_mesh.setFaceVertexColors(self.colors[target], face_indices, vertex_indices)
 
             if self.to_store_weights:
                 skin_cluster = mel.eval(f"findRelatedSkinCluster {target}")
@@ -136,7 +143,7 @@ class SnapshotState(om.MPxCommand):
                 all_vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
                 fn_comp.addElements(list(range(fn_mesh.numVertices)))
 
-                fn_skin.setWeights(dag, all_vtx_comp, all_influences, self.weights)
+                fn_skin.setWeights(dag, all_vtx_comp, all_influences, self.weights[target])
 
             fn_mesh.updateSurface()
 

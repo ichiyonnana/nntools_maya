@@ -13,14 +13,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
-    from PySide6.QtCore import Qt, QSettings, QTimer
-    from PySide6.QtGui import QIntValidator
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
+    from PySide6.QtGui import QIntValidator, QColor, QPen
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit
-    from PySide2.QtCore import Qt, QSettings, QTimer
-    from PySide2.QtGui import QIntValidator
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
+    from PySide2.QtGui import QIntValidator, QColor, QPen
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -50,6 +50,9 @@ ROUND_DIGITS = 2
 
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
+
+# スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
+KEEP_BACKGROUND_ROLE = Qt.UserRole + 1
 
 
 def _get_skincluster(obj):
@@ -110,11 +113,43 @@ def get_selected_object_and_vertices():
     return obj, vertex_indices
 
 
-def _compile_pattern(pattern):
+def get_selected_objects_and_vertices():
+    """選択しているオブジェクトごとに、選択されている頂点を取得する
+
+    Returns:
+        list[tuple[str, list[int]]]: (オブジェクトのロングネーム, 頂点インデックスのリスト) を選択順に並べたもの。
+            コンポーネントを選択していないオブジェクトの頂点は None
+    """
+    components_by_object = {}
+
+    for selection in cmds.ls(selection=True, long=True):
+        obj = _to_transform(cmds.ls(selection, objectsOnly=True, long=True)[0])
+        components = components_by_object.setdefault(obj, [])
+
+        if "." in selection:
+            components.append(selection)
+
+    result = []
+
+    for obj, components in components_by_object.items():
+        if not components:
+            result.append((obj, None))
+            continue
+
+        # 変換できないコンポーネントだと空になり、cmds.ls に空のリストを渡すと全ノードが返るので避ける
+        converted = cmds.polyListComponentConversion(components, toVertex=True) or []
+        vertices = cmds.ls(converted, flatten=True) if converted else []
+        result.append((obj, sorted(set(int(re.search(r"\[(\d+)\]$", vertex).group(1)) for vertex in vertices))))
+
+    return result
+
+
+def _compile_pattern(pattern, case_sensitive):
     """正規表現をコンパイルする。入力途中などで不正な場合は無視する
 
     Args:
         pattern (str): 正規表現
+        case_sensitive (bool): True なら大文字・小文字を区別する
 
     Returns:
         re.Pattern: コンパイルした正規表現。空か不正なら None
@@ -125,7 +160,7 @@ def _compile_pattern(pattern):
 
     try:
 
-        return re.compile(pattern)
+        return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
 
     except re.error:
 
@@ -142,6 +177,54 @@ def is_skinned_mesh(obj):
         bool: メッシュのシェイプと skinCluster を持っていれば True
     """
     return bool(cmds.listRelatives(obj, shapes=True, type="mesh")) and _get_skincluster(obj) is not None
+
+
+def is_influence_locked(influence):
+    """インフルエンスのウェイトがロックされていれば True を返す
+
+    ロックはインフルエンスの lockInfluenceWeights なので、そのインフルエンスを使うすべての skinCluster で共通になる。
+
+    Args:
+        influence (str): インフルエンス名
+
+    Returns:
+        bool: lockInfluenceWeights が有効なら True。アトリビュートが無ければ False
+    """
+    attr = influence + ".lockInfluenceWeights"
+
+    return cmds.objExists(attr) and cmds.getAttr(attr)
+
+
+def _add_influences(skincluster, influences):
+    """skinCluster にインフルエンスをウェイト 0 で追加する. 既存のウェイトとシーンの選択は変えない
+
+    skinCluster の addInfluence は追加したインフルエンスを選択するので、追加前の選択に戻す。
+
+    Args:
+        skincluster (str): インフルエンスを追加する skinCluster
+        influences (list[str]): 追加するインフルエンス名
+    """
+    selection = cmds.ls(selection=True, long=True)
+    cmds.skinCluster(skincluster, e=True, addInfluence=influences, weight=0)
+
+    if selection:
+        cmds.select(selection, replace=True)
+    else:
+        cmds.select(clear=True)
+
+
+def set_influences_locked(influences, locked):
+    """インフルエンスのウェイトのロックを設定する
+
+    Args:
+        influences (list[str]): インフルエンス名
+        locked (bool): True ならロック、False なら解除
+    """
+    for influence in influences:
+        attr = influence + ".lockInfluenceWeights"
+
+        if cmds.objExists(attr):
+            cmds.setAttr(attr, locked)
 
 
 def _get_skin_function_set(obj):
@@ -426,7 +509,8 @@ def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights):
         dp_obj (om.MDagPath): メッシュのシェイプの DAG パス
         fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
         vtx_comp (om.MObject): 設定する頂点のコンポーネント
-        influence_indices (om.MIntArray): インフルエンスの論理インデックス。weights の列の順
+        influence_indices (om.MIntArray): インフルエンスの influenceObjects() での並び順の番号。weights の列の順。
+            setWeights は論理インデックスではなくこの番号を受け取るので、論理インデックスが連続していない skinCluster では両者が食い違う
         weights (list[float]): 頂点ごとに influence_indices の順で並べたウェイト
     """
     normalize_attr = fn_skin.name() + ".normalizeWeights"
@@ -482,21 +566,31 @@ def _round_half_up(value):
     return float(decimal.Decimal(repr(value)).quantize(quantum, rounding=decimal.ROUND_HALF_UP))
 
 
-def _round_weights(row, normalize):
+def _round_weights(row, normalize, locked_columns):
     """1 頂点分のウェイトを ROUND_DIGITS 桁に四捨五入する
+
+    ロックされているインフルエンスのウェイトは変えない。
 
     Args:
         row (list[float]): 1 頂点分のウェイト
         normalize (bool): True なら丸めで生じた合計の 1.0 とのずれを最大のウェイトに足す
+        locked_columns (set[int]): ロックされているインフルエンスの列
 
     Returns:
         list[float]: 丸めたウェイト
     """
-    row = [_round_half_up(w) for w in row]
+    row = [w if c in locked_columns else _round_half_up(w) for c, w in enumerate(row)]
+    unlocked_columns = [c for c in range(len(row)) if c not in locked_columns]
 
-    if normalize and row:
-        largest = row.index(max(row))
-        row[largest] = _round_half_up(row[largest] + 1.0 - sum(row))
+    if normalize and unlocked_columns:
+        largest = max(unlocked_columns, key=lambda c: row[c])
+        adjusted = row[largest] + 1.0 - sum(row)
+
+        # ロックされたウェイトが丸められていなければ、ずれも丸めた桁に収まらない
+        if sum(row[c] for c in locked_columns) == 0.0:
+            adjusted = _round_half_up(adjusted)
+
+        row[largest] = adjusted
 
     return row
 
@@ -509,6 +603,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     1.0 未満の場合は残りを編集対象以外に現在の比率で配分する。
     正規化対象が親のみなら、増減分を各インフルエンスの親（最も近い祖先のジョイント）とやり取りし、親のウェイトが 0 になったらそれ以上増やさない。
     skinCluster に無いインフルエンスと親は追加する。
+    ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
+    親のみで親がロックされているインフルエンスは編集しない。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -523,25 +619,31 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         bool: 親のウェイトが足りずに増やせなかった頂点があれば True
     """
     skincluster = _get_skincluster(obj)
-    influence_paths = cmds.ls(influences, long=True)
+    influence_paths = [path for path in cmds.ls(influences, long=True) if not is_influence_locked(path)]
     parent_by_influence = {}
 
     if normalize_mode == NORMALIZE_PARENT:
         for path in influence_paths:
             ancestors = _get_ancestor_joints(path)
 
-            if ancestors:
-                parent_by_influence[path] = ancestors[0]
-            else:
+            if not ancestors:
                 cmds.warning("%s に親のジョイントが無いため編集しません" % path)
+            elif is_influence_locked(ancestors[0]):
+                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, ancestors[0]))
+            else:
+                parent_by_influence[path] = ancestors[0]
 
         influence_paths = list(parent_by_influence)
+
+    if not influence_paths:
+
+        return False
 
     bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
     missing = [path for path in dict.fromkeys(influence_paths + list(parent_by_influence.values())) if path not in bound_paths]
 
     if missing:
-        cmds.skinCluster(skincluster, e=True, addInfluence=missing, weight=0)
+        _add_influences(skincluster, missing)
 
     dp_obj, fn_skin = _get_skin_function_set(obj)
     influence_dps = fn_skin.influenceObjects()
@@ -555,7 +657,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
     weights = list(weights)
-    other_columns = [c for c in range(influence_count) if c not in target_columns]
+    locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
+    other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
     limited = False
 
     for v in range(len(vertex_indices)):
@@ -566,16 +669,22 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
             other_sum = sum(row[c] for c in other_columns)
+            available = 1.0 - sum(row[c] for c in locked_columns)
 
-            if target_sum >= 1.0 or other_sum == 0.0:
-                # 編集対象以外に配分できないので編集対象だけで 1.0 にする
+            # ロックされたウェイトだけで 1.0 に達していれば配分できる分が無い
+            if available <= 0.0:
+                continue
+
+            if target_sum >= available or other_sum == 0.0:
+                # 編集対象以外に配分できないので編集対象だけで残りを埋める
                 if target_sum == 0.0:
                     continue
 
-                row = [new_values[c] / target_sum if c in new_values else 0.0 for c in range(influence_count)]
+                scale = available / target_sum
+                row = [new_values[c] * scale if c in new_values else row[c] if c in locked_columns else 0.0 for c in range(influence_count)]
             else:
-                scale = (1.0 - target_sum) / other_sum
-                row = [new_values[c] if c in new_values else row[c] * scale for c in range(influence_count)]
+                scale = (available - target_sum) / other_sum
+                row = [new_values[c] if c in new_values else row[c] if c in locked_columns else row[c] * scale for c in range(influence_count)]
 
         elif normalize_mode == NORMALIZE_PARENT:
             for c in target_columns:
@@ -594,11 +703,11 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 row[c] = new_values[c]
 
         if round_weights:
-            row = _round_weights(row, normalize_mode != NORMALIZE_NONE)
+            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns)
 
         weights[start:start + influence_count] = row
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
+    influence_indices = om.MIntArray(range(len(influence_dps)))
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
@@ -611,10 +720,11 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int]): 書き換える頂点のインデックス
-        modify (function): 1 頂点分のウェイトのリストを受け取り、書き換えたリストを返す関数
+        modify (function): 1 頂点分のウェイトのリストと、ロックされているインフルエンスの列の集合を受け取り、書き換えたリストを返す関数
     """
     dp_obj, fn_skin = _get_skin_function_set(obj)
     influence_dps = fn_skin.influenceObjects()
+    locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
 
     fn_comp = om.MFnSingleIndexedComponent()
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
@@ -624,29 +734,34 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
     weights = list(weights)
 
     for start in range(0, len(weights), influence_count):
-        weights[start:start + influence_count] = modify(weights[start:start + influence_count])
+        weights[start:start + influence_count] = modify(weights[start:start + influence_count], locked_columns)
 
-    influence_indices = om.MIntArray([fn_skin.indexForInfluenceObject(dp) for dp in influence_dps])
+    influence_indices = om.MIntArray(range(len(influence_dps)))
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
-def _normalize_row(row):
+def _normalize_row(row, locked_columns):
     """1 頂点分のウェイトを合計が 1.0 になるよう割る。合計が 0 ならそのまま
+
+    ロックされているインフルエンスのウェイトは変えず、残りを 1.0 からロックされたウェイトを引いた値に合わせる。
 
     Args:
         row (list[float]): 1 頂点分のウェイト
+        locked_columns (set[int]): ロックされているインフルエンスの列
 
     Returns:
         list[float]: 正規化したウェイト
     """
-    total = sum(row)
+    total = sum(w for c, w in enumerate(row) if c not in locked_columns)
 
     if total == 0.0:
 
         return row
 
-    return [w / total for w in row]
+    scale = max(0.0, 1.0 - sum(row[c] for c in locked_columns)) / total
+
+    return [w if c in locked_columns else w * scale for c, w in enumerate(row)]
 
 
 def prune_weights(obj, vertex_indices, normalize):
@@ -657,18 +772,19 @@ def prune_weights(obj, vertex_indices, normalize):
         vertex_indices (list[int]): 対象の頂点のインデックス
         normalize (bool): True なら 0 にした後で正規化する
     """
-    def prune(row):
+    def prune(row, locked_columns):
         """1 頂点分のウェイトを Prune する
 
         Args:
             row (list[float]): 1 頂点分のウェイト
+            locked_columns (set[int]): ロックされているインフルエンスの列。Prune しない
 
         Returns:
             list[float]: Prune したウェイト
         """
-        row = [0.0 if w < PRUNE_THRESHOLD else w for w in row]
+        row = [0.0 if w < PRUNE_THRESHOLD and c not in locked_columns else w for c, w in enumerate(row)]
 
-        return _normalize_row(row) if normalize else row
+        return _normalize_row(row, locked_columns) if normalize else row
 
     _modify_vertex_weights(obj, vertex_indices, prune)
 
@@ -681,6 +797,47 @@ def normalize_weights(obj, vertex_indices):
         vertex_indices (list[int]): 対象の頂点のインデックス
     """
     _modify_vertex_weights(obj, vertex_indices, _normalize_row)
+
+
+def move_weights(obj, vertex_indices, pairs):
+    """指定した頂点で、インフルエンスのウェイトを別のインフルエンスへ移す
+
+    移し元のウェイトは 0 になるが、インフルエンスは skinCluster に残す。
+    複数の組は、移す前のウェイトをもとに同時に移す。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+        pairs (list[tuple[str, str]]): (移し元, 移し先) のインフルエンスのフルパス。どちらも skinCluster のインフルエンスであること
+    """
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    influence_dps = fn_skin.influenceObjects()
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    column_pairs = [(column_by_path[source], column_by_path[target]) for source, target in pairs if source != target]
+
+    if vertex_indices is None:
+        vertex_indices = range(om.MFnMesh(dp_obj).numVertices)
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(sorted(set(vertex_indices)))
+
+    weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+    weights = list(weights)
+
+    for start in range(0, len(weights), influence_count):
+        row = weights[start:start + influence_count]
+        new_row = list(row)
+
+        for source_column, target_column in column_pairs:
+            new_row[source_column] -= row[source_column]
+            new_row[target_column] += row[source_column]
+
+        weights[start:start + influence_count] = new_row
+
+    influence_indices = om.MIntArray(range(len(influence_dps)))
+
+    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
 def _clear_weights_except(obj, skincluster, influences):
@@ -729,22 +886,116 @@ def _duplicate_to_world(obj):
     """
     duplicated = cmds.duplicate(obj)[0]
 
-    # 子のトランスフォームと skinCluster が使っていた Orig などの中間シェイプは不要
-    children = cmds.listRelatives(duplicated, children=True, type="transform", fullPath=True) or []
-    intermediates = cmds.ls(cmds.listRelatives(duplicated, shapes=True, fullPath=True) or [], intermediateObjects=True, long=True)
+    # ペアレント変更で名前が変わっても失敗時に削除できるよう UUID で追跡する
+    duplicated_uuid = cmds.ls(duplicated, uuid=True)[0]
 
-    if children + intermediates:
-        cmds.delete(children + intermediates)
+    try:
+        # 子のトランスフォームと skinCluster が使っていた Orig などの中間シェイプは不要
+        children = cmds.listRelatives(duplicated, children=True, type="transform", fullPath=True) or []
+        intermediates = cmds.ls(cmds.listRelatives(duplicated, shapes=True, fullPath=True) or [], intermediateObjects=True, long=True)
 
-    if cmds.listRelatives(duplicated, parent=True):
-        duplicated = cmds.parent(duplicated, world=True)[0]
+        if children + intermediates:
+            cmds.delete(children + intermediates)
 
-    cmds.makeIdentity(duplicated, apply=True, translate=True, rotate=True, scale=True)
+        if cmds.listRelatives(duplicated, parent=True):
+            duplicated = cmds.parent(duplicated, world=True)[0]
+
+        # 複製元でロックされていたアトリビュートは複製でもロックされたままでフリーズできない
+        for attr in ("translate", "rotate", "scale"):
+            cmds.setAttr(duplicated + "." + attr, lock=False)
+
+            for axis in "XYZ":
+                cmds.setAttr(duplicated + "." + attr + axis, lock=False)
+
+        cmds.makeIdentity(duplicated, apply=True, translate=True, rotate=True, scale=True)
+
+    except Exception:
+        remaining = cmds.ls(duplicated_uuid, long=True)
+
+        if remaining:
+            cmds.delete(remaining)
+
+        raise
 
     return duplicated
 
 
-def transfer_weight(source, targets):
+def _backup_weights(obj):
+    """全頂点のウェイトを、元に戻すために取得する
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+
+    Returns:
+        tuple[list[str], om.MDoubleArray]: (インフルエンスのフルパス, 頂点ごとにインフルエンスの順で並べたウェイト)
+    """
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_obj).numVertices)
+    weights, _ = fn_skin.getWeights(dp_obj, vtx_comp)
+    influences = [dp.fullPathName() for dp in fn_skin.influenceObjects()]
+
+    return influences, weights
+
+
+def _restore_weights(obj, backup, vertex_indices=None):
+    """_backup_weights で取得したウェイトを正規化せずに書き戻す
+
+    取得した後で追加されたインフルエンスのウェイトは 0 にする。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
+        vertex_indices (list[int], optional): 書き戻す頂点のインデックス。省略時は全頂点. Defaults to None.
+    """
+    backup_influences, backup_weights = backup
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+
+    if vertex_indices is None:
+        vertex_indices = range(om.MFnMesh(dp_obj).numVertices)
+
+    # コンポーネント内の頂点の並びと、書き戻すウェイトの並びを確実に揃えるため昇順にする
+    vertex_indices = sorted(vertex_indices)
+
+    if not vertex_indices:
+
+        return
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_indices)
+
+    influence_dps = fn_skin.influenceObjects()
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    backup_columns = [column_by_path[influence] for influence in backup_influences]
+    backup_count = len(backup_influences)
+    weights = []
+
+    for v in vertex_indices:
+        row = [0.0] * len(influence_dps)
+
+        for i, column in enumerate(backup_columns):
+            row[column] = backup_weights[v * backup_count + i]
+
+        weights.extend(row)
+
+    influence_indices = om.MIntArray(range(len(influence_dps)))
+
+    # 元のウェイトがそのまま入るよう、書き戻す間だけ skinCluster の正規化を止める
+    normalize_attr = fn_skin.name() + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
+
+
+def transfer_weight(source, targets, vertex_indices_by_target=None):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
     deformerWeights はオブジェクト空間の位置で対応付けるため、ソースとターゲットをそれぞれルート直下に複製してフリーズし、
@@ -753,10 +1004,14 @@ def transfer_weight(source, targets):
     ターゲットがバインド済みなら現在の skinCluster を維持し、ソースのインフルエンスのうち足りないものを追加する。
     未バインドならソースと同じインフルエンスでバインドする。
     ターゲットにだけあるインフルエンスのウェイトは 0 にする。
+    バインド済みのターゲットで転送する頂点を指定していれば、それ以外の頂点は転送前のウェイトに戻す。
+    未バインドのターゲットは、頂点の指定によらず全頂点に転送する。
 
     Args:
         source (str): ウェイトの転送元。skinCluster を持つこと
         targets (list[str]): ウェイトの転送先
+        vertex_indices_by_target (dict[str, list[int]], optional): ターゲットごとの転送する頂点のインデックス。
+            含まれないターゲットと値が None のターゲットは全頂点. Defaults to None.
     """
     source_skincluster = _get_skincluster(source)
 
@@ -804,23 +1059,251 @@ def transfer_weight(source, targets):
                 cmds.delete(duplicated)
 
             target_skincluster = _get_skincluster(target)
+            is_new_bind = not target_skincluster
+            backup = None if is_new_bind else _backup_weights(target)
+            original_shapes = cmds.listRelatives(target, shapes=True, fullPath=True) or []
+            missing = []
 
-            if target_skincluster:
-                target_influences = cmds.skinCluster(target_skincluster, q=True, influence=True)
-                missing = nu.list_diff(influences, target_influences)
+            try:
+                if target_skincluster:
+                    target_influences = cmds.skinCluster(target_skincluster, q=True, influence=True)
+                    missing = nu.list_diff(influences, target_influences)
 
-                if missing:
-                    cmds.skinCluster(target_skincluster, e=True, addInfluence=missing, weight=0)
+                    if missing:
+                        cmds.skinCluster(target_skincluster, e=True, addInfluence=missing, weight=0)
 
-            else:
-                target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
+                else:
+                    target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-            cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
-            _clear_weights_except(target, target_skincluster, influences)
-            cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
+                cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
+                _clear_weights_except(target, target_skincluster, influences)
+                cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
+
+                vertex_indices = (vertex_indices_by_target or {}).get(target)
+
+                if vertex_indices is not None and not is_new_bind:
+                    # インポートは全頂点に入るので、転送しない頂点を転送前のウェイトに戻す
+                    transfer_vertices = set(vertex_indices)
+                    vertex_count = cmds.polyEvaluate(target, vertex=True)
+                    _restore_weights(target, backup, [v for v in range(vertex_count) if v not in transfer_vertices])
+
+            except Exception:
+                # このターゲットを転送前の状態に戻す
+                if is_new_bind:
+                    created_skincluster = _get_skincluster(target)
+
+                    if created_skincluster:
+                        cmds.skinCluster(created_skincluster, e=True, unbind=True)
+
+                    # アンバインドしてもバインド時に作られた Orig シェイプは残る
+                    created_shapes = nu.list_diff(cmds.listRelatives(target, shapes=True, fullPath=True) or [], original_shapes)
+
+                    if created_shapes:
+                        cmds.delete(created_shapes)
+
+                else:
+                    added = [influence for influence in missing if influence in cmds.skinCluster(target_skincluster, q=True, influence=True)]
+
+                    if added:
+                        cmds.skinCluster(target_skincluster, e=True, removeInfluence=added)
+
+                    _restore_weights(target, backup)
+
+                raise
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class KeepBackgroundDelegate(QStyledItemDelegate):
+    """KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる.
+
+    選択していることは選択色の枠で示す。
+    """
+
+    def paint(self, painter, option, index):
+        """セルを描画する.
+
+        Args:
+            painter (QPainter): 描画に使うペインター
+            option (QStyleOptionViewItem): 描画のオプション
+            index (QModelIndex): 描画するセルのインデックス
+        """
+        if not (index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected):
+            super().paint(painter, option, index)
+
+            return
+
+        unselected_option = QStyleOptionViewItem(option)
+        unselected_option.state &= ~QStyle.State_Selected
+        super().paint(painter, unselected_option, index)
+
+        painter.save()
+        painter.setPen(QPen(option.palette.highlight().color(), 2))
+        painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+        painter.restore()
+
+
+class ReplaceInfluenceDialog(QDialog):
+    """インフルエンスの置換ダイアログ.
+
+    左に置換前、右に置換後のインフルエンス名を 1 行に 1 つずつ書き、同じ行同士で置換前から置換後へウェイトを移す。
+    インフルエンスは消去しない。
+    """
+
+    def __init__(self, obj, vertex_indices, influences, move_callback, parent=None):
+        """コンストラクタ.
+
+        Args:
+            obj (str): ウェイトを移すメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+            influences (list[str]): 置換前の欄に入れておくインフルエンス名
+            move_callback (function): 入力を確かめた後にウェイトを移す関数。(obj, vertex_indices, (移し元, 移し先) のフルパスのリスト, 追加するインフルエンスのフルパスのリスト) を受け取る
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.obj = obj
+        self.vertex_indices = vertex_indices
+        self.move_callback = move_callback
+
+        self.setWindowTitle("インフルエンスの置換")
+        self.setModal(True)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        margin = round(10 * scale)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(margin, margin, margin, margin)
+
+        self.te_sources = QPlainTextEdit("\n".join(influences))
+        self.te_targets = QPlainTextEdit()
+
+        edit_row = QHBoxLayout()
+
+        for text_edit in (self.te_sources, self.te_targets):
+            text_edit.setLineWrapMode(QPlainTextEdit.NoWrap)
+            text_edit.setMinimumSize(round(160 * scale), round(300 * scale))
+            edit_row.addWidget(text_edit)
+
+        column.addLayout(edit_row)
+
+        # 同じ行同士が対応するので、縦スクロールを左右で揃える
+        self.te_sources.verticalScrollBar().valueChanged.connect(self.te_targets.verticalScrollBar().setValue)
+        self.te_targets.verticalScrollBar().valueChanged.connect(self.te_sources.verticalScrollBar().setValue)
+
+        move_button = QPushButton("ウェイトの移動")
+        move_button.clicked.connect(self.on_move)
+        cancel_button = QPushButton("キャンセル")
+        cancel_button.clicked.connect(self.reject)
+
+        button_row = QHBoxLayout()
+        button_row.addWidget(move_button)
+        button_row.addWidget(cancel_button)
+        column.addLayout(button_row)
+
+    def on_move(self, *args):
+        """入力を確かめてウェイトを移し、ダイアログを閉じる.
+
+        入力に問題があれば行番号を付けて伝え、ダイアログは閉じない。
+        置換後のインフルエンスがバインドされていなければ、インフルエンスとして追加するかを尋ねる。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if not cmds.objExists(self.obj) or not is_skinned_mesh(self.obj):
+            self.show_message("%s に skinCluster がありません" % self.obj, ["OK"])
+
+            return
+
+        bound_paths = cmds.ls(cmds.skinCluster(_get_skincluster(self.obj), q=True, influence=True), long=True)
+        sources = self.te_sources.toPlainText().splitlines()
+        targets = self.te_targets.toPlainText().splitlines()
+        errors = []
+        pairs = []
+        unbound_targets = []
+
+        for line_number in range(1, max(len(sources), len(targets)) + 1):
+            source = sources[line_number - 1].strip() if line_number <= len(sources) else ""
+            target = targets[line_number - 1].strip() if line_number <= len(targets) else ""
+
+            if not source and not target:
+                continue
+
+            if not source:
+                errors.append("%d: 置換前のインフルエンス名がありません" % line_number)
+                continue
+
+            if not target:
+                errors.append("%d: 置換後のインフルエンス名がありません" % line_number)
+                continue
+
+            source_paths = cmds.ls(source, long=True)
+
+            if len(source_paths) != 1:
+                errors.append("%d:%s は存在しません" % (line_number, source))
+                continue
+
+            if source_paths[0] not in bound_paths:
+                errors.append("%d:%s はバインドされていません" % (line_number, source))
+                continue
+
+            target_paths = cmds.ls(target, type="joint", long=True)
+
+            if len(target_paths) != 1:
+                errors.append("%d:%s は存在しません" % (line_number, target))
+                continue
+
+            if target_paths[0] not in bound_paths and target_paths[0] not in unbound_targets:
+                unbound_targets.append(target_paths[0])
+
+            pairs.append((source_paths[0], target_paths[0]))
+
+        if errors:
+            self.show_message("\n".join(errors), ["OK"])
+
+            return
+
+        if not pairs:
+            self.show_message("置換するインフルエンスがありません", ["OK"])
+
+            return
+
+        if unbound_targets:
+            names = "\n".join(nu.get_basename(path) for path in unbound_targets)
+            result = self.show_message("以下のジョイントはバインドされていません。インフルエンスとして追加しますか?\n\n%s" % names, ["追加", "キャンセル"])
+
+            if result != "追加":
+
+                return
+
+        self.move_callback(self.obj, self.vertex_indices, pairs, unbound_targets)
+        self.accept()
+
+    def show_message(self, message, buttons):
+        """このダイアログを親にしたメッセージボックスを表示し、押したボタンの文字列を返す.
+
+        Maya の confirmDialog はメインウィンドウを親にするので、モーダルのこのダイアログより前に出るよう、このダイアログを親にする。
+
+        Args:
+            message (str): 表示するメッセージ
+            buttons (list[str]): ボタンの文字列。先頭が既定のボタン、末尾がウィンドウを閉じたときのボタン
+
+        Returns:
+            str: 押したボタンの文字列
+        """
+        box = QMessageBox(self)
+        box.setWindowTitle(self.windowTitle())
+        box.setText(message)
+        push_buttons = [box.addButton(label, QMessageBox.ActionRole) for label in buttons]
+        box.setDefaultButton(push_buttons[0])
+        box.setEscapeButton(push_buttons[-1])
+
+        # PySide2 には exec が無く exec_ だけがある
+        (box.exec if hasattr(box, "exec") else box.exec_)()
+        clicked = box.clickedButton()
+
+        return clicked.text() if clicked else buttons[-1]
 
 
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
@@ -830,6 +1313,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     edit_values = (0.0, 0.01, 0.05, 0.1, 0.5, 1.0)
     default_display_digits = 7
     max_display_digits = 15
+    header_row_color = "#4e7193"
+    locked_row_color = "#666666"
+    unbound_row_color = "#7a4660"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -857,11 +1343,20 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table_object = None
         self.table_vertex_indices = None
 
+        # 表で選択しているセルの (インフルエンス名, 列)。表を作り直したり空にしたりしても選択を保つため、表とは別に持つ
+        self.selected_cells = set()
+
+        # 表に並べているインフルエンスのうち、表示しているオブジェクトにバインドされていないもの
+        self.unbound_influences = set()
+
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
 
         # 設定を UI に反映している間は変更による保存をしない
         self.is_applying_settings = False
+
+        # 列幅をプログラムから変えている間は、列幅の変更による 2 列目の調整をしない
+        self.is_adjusting_columns = False
 
     def create(self):
         """ウィンドウの作成と表示."""
@@ -872,17 +1367,17 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.load_settings()
         self.connect_save_settings()
 
-        # 縦方向だけサイズを変えられるようにし、初期サイズは最小サイズにする
-        minimum_size = self.minimumSizeHint()
-        self.setFixedWidth(self.sizeHint().width())
-        self.reset_button.setFixedWidth(self.width() // 3)
-        self.setMinimumHeight(minimum_size.height())
-        self.resize(self.width(), minimum_size.height())
+        # 初期サイズは幅が推奨サイズ、高さが最小サイズ
+        self.resize(self.sizeHint().width(), self.minimumSizeHint().height())
 
         if geometry:
             self.restoreGeometry(geometry)
 
         self.show()
+
+        half_width = self.table.viewport().width() // 2
+        self.table.setColumnWidth(0, half_width)
+        self.table.setColumnWidth(1, self.table.viewport().width() - half_width)
 
         # ウィンドウを親にしてウィンドウと一緒に破棄されるようにする
         cmds.scriptJob(event=["SelectionChanged", self.update_table], parent=window_name)
@@ -895,20 +1390,25 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         インフルエンスの親・子にチェックがあれば、ウェイトが 0 でないインフルエンスの親・子をウェイトが 0 でも追加する。
         追加したインフルエンスは「追加インフルエンスにも適用」にチェックがある場合だけゼロの非表示の対象になる。
         何も選択していないか、skinCluster を持たないメッシュなどの変形可能なジオメトリを選択していれば表をクリアする。
-        ジョイントなど skinCluster を持ち得ないものを選択していれば、表示しているオブジェクトのまま作り直す。
+        ただし選択しているインフルエンスはウェイトを空欄にして表に残す。
+        ジョイントを選択していれば同様に表をクリアし、シーンで選択しているジョイントと表で選択しているインフルエンスをウェイトを空欄にして表示する。
+        メッシュを選択する前に、編集するインフルエンスを表で選択できるようにするため。
+        ジョイント以外の skinCluster を持ち得ないものを選択していれば、表示しているオブジェクトのまま作り直す。
         表示をロックしている場合は選択によらず表示しているオブジェクトのまま作り直す。
         ただし表示しているオブジェクトの頂点を選択していれば、その頂点の平均にする。
-        作り直しで行が並び替わっても、選択していたインフルエンスを名前で選択し直す。
-        表示をロックしている場合、選択しているインフルエンスはウェイトが 0 でも表から省かない。
-        フィルタパターンを入力していれば、名前がマッチするものだけを表示する。
+        作り直しで行が並び替わったり、表を空にした後でも、ツール内で保持している選択をインフルエンス名で選択し直す。
+        選択しているインフルエンスは、ウェイトが 0 でもフィルタにマッチしなくても表から省かない。
+        肯定フィルタを入力していれば、名前がマッチするものだけを表示する。
+        否定フィルタを入力していれば、名前がマッチするものを表示しない。
         追加パターンにマッチする名前のバインド済みジョイントは、フィルタやゼロの非表示によらず表示する。
         選択で表示するオブジェクトが決まったとき、正規化しないを選んでいても、その skinCluster の正規化が None 以外なら正規化対象を全部に戻す。
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
-        selected_influences = self.get_selected_influences()
+        selected_influences = set(influence for influence, _ in self.selected_cells)
         obj, vertex_indices = get_selected_object_and_vertices()
+        selected_joints = []
 
         if self.cb_lock_table.isChecked() and self.table_object is not None:
             if obj == self.table_object:
@@ -923,14 +1423,30 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.table_object = None
             self.table_vertex_indices = None
 
+        elif cmds.objectType(obj, isAType="joint"):
+            self.table_object = None
+            self.table_vertex_indices = None
+            selected_joints = cmds.ls(selection=True, type="joint")
+
         if self.table_object is None or not cmds.objExists(self.table_object):
             self.table_object = None
-            self.set_table_rows("", [])
+
+            # 表示するオブジェクトが無くても、選択しているインフルエンスと選択しているジョイントはウェイトを空欄にして表示する
+            influences = selected_influences | set(selected_joints)
+
+            if self.rb_sort_by_full_path.isChecked():
+                influences = sorted(influences, key=lambda x: (cmds.ls(x, long=True) or [x])[0].lower())
+            else:
+                influences = sorted(influences, key=lambda x: x.lower())
+
+            self.set_table_rows("", [(influence, "") for influence in influences])
+            self.restore_table_selection()
 
             return
 
         obj = self.table_object
         weight_by_name = dict(get_average_weights(obj, self.table_vertex_indices))
+        bound_influences = set(weight_by_name)
         weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
 
         added_influences = set()
@@ -950,11 +1466,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 if children:
                     added_influences.update(cmds.ls(children))
 
-        # 表示していないインフルエンスを編集する状況を避けるため、ロック中は選択しているインフルエンスを必ず表に残す
-        kept_influences = set(selected_influences) if self.cb_lock_table.isChecked() else set()
+        # 表示していないインフルエンスを編集する状況を避けるため、選択しているインフルエンスは必ず表に残す
+        kept_influences = set(selected_influences)
 
         # 追加パターンにマッチするバインド済みジョイントは、フィルタやゼロの非表示によらず常に表示する
-        add_regex = _compile_pattern(self.le_add_pattern.text())
+        case_sensitive = self.cb_case_sensitive.isChecked()
+        add_regex = _compile_pattern(self.le_add_pattern.text(), case_sensitive)
 
         if add_regex:
             bound_joints = cmds.ls(list(weight_by_name), type="joint")
@@ -964,14 +1481,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         for influence in added_influences | kept_influences:
             weight_by_name.setdefault(influence, 0.0)
 
-        filter_regex = _compile_pattern(self.le_filter_pattern.text())
+        include_regex = _compile_pattern(self.le_include_pattern.text(), case_sensitive)
+        exclude_regex = _compile_pattern(self.le_exclude_pattern.text(), case_sensitive)
         hide_zero = self.cb_hide_zero.isChecked()
         apply_to_added = self.cb_apply_to_added_influences.isChecked()
         weights = []
 
         for influence, weight in weight_by_name.items():
             if influence not in kept_influences:
-                if filter_regex and not filter_regex.search(nu.get_basename(influence)):
+                if include_regex and not include_regex.search(nu.get_basename(influence)):
+                    continue
+
+                if exclude_regex and exclude_regex.search(nu.get_basename(influence)):
                     continue
 
                 if hide_zero and weight == 0.0 and (apply_to_added or influence not in added_influences):
@@ -981,16 +1502,33 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         if self.rb_sort_by_weight.isChecked():
             weights.sort(key=lambda x: x[1], reverse=True)
+        elif self.rb_sort_by_full_path.isChecked():
+            weights.sort(key=lambda x: (cmds.ls(x[0], long=True) or [x[0]])[0].lower())
         else:
             weights.sort(key=lambda x: x[0].lower())
 
+        # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
         digits = self.get_display_digits()
-        rows = [(influence, "%.*f" % (digits, weight)) for influence, weight in weights]
-        self.set_table_rows(nu.get_basename(obj), rows)
+        rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
+        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences)
+        self.restore_table_selection()
+
+    def restore_table_selection(self):
+        """ツール内で保持している選択を、スプレッドシートのセルにインフルエンス名で選択し直す."""
+        # 選択し直しで on_table_selection_changed が呼ばれないようにする
+        self.table.blockSignals(True)
 
         for row_index in range(1, self.table.rowCount()):
-            if self.table.item(row_index, 0).text() in selected_influences:
-                self.table.item(row_index, 0).setSelected(True)
+            influence = self.table.item(row_index, 0).text()
+
+            if not influence:
+                continue
+
+            for column_index in range(self.table.columnCount()):
+                if (influence, column_index) in self.selected_cells:
+                    self.table.item(row_index, column_index).setSelected(True)
+
+        self.table.blockSignals(False)
 
     def layout(self):
         """UI レイアウト."""
@@ -1018,30 +1556,21 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.rb_sort_by_weight = QRadioButton("ウェイト順")
         self.rb_sort_by_name = QRadioButton("名前順")
+        self.rb_sort_by_full_path = QRadioButton("フルパス順")
         self.rb_sort_by_weight.setChecked(True)
 
         sort_group = QButtonGroup(self)
         sort_group.addButton(self.rb_sort_by_weight)
         sort_group.addButton(self.rb_sort_by_name)
-
-        sort_row = QHBoxLayout()
-        sort_row.setSpacing(spacing)
-        sort_row.addWidget(self.rb_sort_by_weight)
-        sort_row.addWidget(self.rb_sort_by_name)
-        column.addLayout(sort_row)
+        sort_group.addButton(self.rb_sort_by_full_path)
 
         self.cb_hide_zero = QCheckBox("ゼロを非表示")
         self.cb_apply_to_added_influences = QCheckBox("追加インフルエンスにも適用")
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(spacing)
-        filter_row.addWidget(self.cb_hide_zero)
-        filter_row.addWidget(self.cb_apply_to_added_influences)
-        column.addLayout(filter_row)
-
         # toggled は切り替えで 2 つのボタンから発行されるので、クリックした方だけが発行する clicked を使う
         self.rb_sort_by_name.clicked.connect(self.update_table)
         self.rb_sort_by_weight.clicked.connect(self.update_table)
+        self.rb_sort_by_full_path.clicked.connect(self.update_table)
         self.cb_hide_zero.toggled.connect(self.update_table)
 
         self.cb_lock_table = QCheckBox("表示をロック")
@@ -1052,20 +1581,62 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
-        lock_row = QHBoxLayout()
-        lock_row.setSpacing(spacing)
-        lock_row.addWidget(self.cb_lock_table)
-        lock_row.addWidget(QLabel("表示桁"))
-        lock_row.addWidget(self.le_display_digits)
-        lock_row.addStretch()
-        column.addLayout(lock_row)
+        display_digits_row = QHBoxLayout()
+        display_digits_row.setSpacing(spacing)
+        display_digits_row.addWidget(QLabel("表示桁"))
+        display_digits_row.addWidget(self.le_display_digits)
+        display_digits_row.addStretch()
+
+        # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
+        display_grid = QGridLayout()
+        display_grid.setSpacing(spacing)
+        display_grid.setColumnStretch(0, 1)
+        display_grid.setColumnStretch(1, 1)
+        display_grid.setColumnStretch(2, 1)
+        display_grid.addWidget(self.rb_sort_by_weight, 0, 0)
+        display_grid.addWidget(self.rb_sort_by_name, 0, 1)
+        display_grid.addWidget(self.rb_sort_by_full_path, 0, 2)
+        display_grid.addWidget(self.cb_hide_zero, 1, 0)
+        display_grid.addWidget(self.cb_apply_to_added_influences, 1, 1, 1, 2)
+        display_grid.addWidget(self.cb_lock_table, 2, 0)
+
+        self.cb_case_sensitive = QCheckBox("正規表現で大文字・小文字を区別")
+        self.cb_case_sensitive.toggled.connect(self.update_table)
+        display_grid.addWidget(self.cb_case_sensitive, 2, 1, 1, 2)
+        column.addLayout(display_grid)
+
+        self.le_include_pattern = QLineEdit()
+        self.le_exclude_pattern = QLineEdit()
+        self.le_add_pattern = QLineEdit()
+
+        pattern_grid = QGridLayout()
+        pattern_grid.setSpacing(spacing)
+        pattern_grid.addWidget(QLabel("肯定フィルタ"), 0, 0)
+        pattern_grid.addWidget(self.le_include_pattern, 0, 1)
+        pattern_grid.addWidget(QLabel("否定フィルタ"), 1, 0)
+        pattern_grid.addWidget(self.le_exclude_pattern, 1, 1)
+        pattern_grid.addWidget(QLabel("追加パターン"), 2, 0)
+        pattern_grid.addWidget(self.le_add_pattern, 2, 1)
+        column.addLayout(pattern_grid)
+
+        self.le_include_pattern.textChanged.connect(self.update_table)
+        self.le_exclude_pattern.textChanged.connect(self.update_table)
+        self.le_add_pattern.textChanged.connect(self.update_table)
 
         self.table = QTableWidget(0, 2)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+
+        # 2 列目の右端をドラッグすると合計の幅が変わるので、幅は 1 列目に合わせて変えるだけにする
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.table.installEventFilter(self)
+        self.table.horizontalHeader().sectionResized.connect(self.on_column_resized)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
+        self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
+        self.table.setItemDelegate(KeepBackgroundDelegate(self.table))
+        self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
         frame = self.table.frameWidth() * 2
@@ -1094,20 +1665,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.cb_influence_parent.toggled.connect(self.update_table)
         self.cb_influence_child.toggled.connect(self.update_table)
         column.addLayout(checkbox_grid)
-
-        self.le_filter_pattern = QLineEdit()
-        self.le_add_pattern = QLineEdit()
-
-        pattern_grid = QGridLayout()
-        pattern_grid.setSpacing(spacing)
-        pattern_grid.addWidget(QLabel("フィルタパターン"), 0, 0)
-        pattern_grid.addWidget(self.le_filter_pattern, 0, 1)
-        pattern_grid.addWidget(QLabel("追加パターン"), 1, 0)
-        pattern_grid.addWidget(self.le_add_pattern, 1, 1)
-        column.addLayout(pattern_grid)
-
-        self.le_filter_pattern.textChanged.connect(self.update_table)
-        self.le_add_pattern.textChanged.connect(self.update_table)
 
         column.addWidget(self.create_separator())
         column.addWidget(QLabel("編集モード"))
@@ -1178,6 +1735,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.reset_button.clicked.connect(self.on_reset_ui)
 
         reset_row = QHBoxLayout()
+        reset_row.addLayout(display_digits_row)
         reset_row.addStretch()
         reset_row.addWidget(self.reset_button)
         column.addLayout(reset_row)
@@ -1194,6 +1752,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         return {
             "hide_zero": self.cb_hide_zero,
             "apply_to_added_influences": self.cb_apply_to_added_influences,
+            "case_sensitive": self.cb_case_sensitive,
             "influence_parent": self.cb_influence_parent,
             "influence_child": self.cb_influence_child,
             "deform_influence": self.cb_deform_influence,
@@ -1208,7 +1767,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             dict[str, dict[str, QRadioButton]]: 設定ファイルのキーと、値とラジオボタンの対応。各グループの先頭が初期値
         """
         return {
-            "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name},
+            "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name, "full_path": self.rb_sort_by_full_path},
             "edit_mode": {EDIT_SET: self.rb_edit_set, EDIT_ADD: self.rb_edit_add, EDIT_ADD_PERCENT: self.rb_edit_add_percent},
             "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_NONE: self.rb_normalize_none},
             }
@@ -1266,7 +1825,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.apply_settings(settings)
 
     def save_settings(self, *args):
-        """UI の設定を設定ファイルに保存する. フィルタパターン・追加パターン・表示をロックは保存しない.
+        """UI の設定を設定ファイルに保存する. 肯定フィルタ・否定フィルタ・追加パターン・表示をロックは保存しない.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -1303,14 +1862,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
-        """UI を初期値に戻す. 保存しないフィルタパターン・追加パターン・表示をロックも戻す.
+        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックも戻す.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         self.apply_settings(self.get_default_settings())
         self.cb_lock_table.setChecked(False)
-        self.le_filter_pattern.setText("")
+        self.le_include_pattern.setText("")
+        self.le_exclude_pattern.setText("")
         self.le_add_pattern.setText("")
         self.save_settings()
 
@@ -1429,6 +1989,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_table_item_changed(self, item):
         """スプレッドシートのウェイトのセルを書き換えたら、その値で Set する.
 
+        書き換えたセルの行が表の選択に含まれていれば、選択しているすべてのインフルエンスにその値を Set する。
         正規化対象と編集後の Round は UI に従う。
 
         Args:
@@ -1446,9 +2007,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         except ValueError:
             value = None
 
+        selected_influences = self.get_selected_influences()
+        influences = selected_influences if influence in selected_influences else [influence]
+
         # シグナルの処理中に表を作り直すと書き換え中のセルが消えるので、処理を後回しにする
         if influence and value is not None:
-            QTimer.singleShot(0, lambda: self.apply_edit(EDIT_SET, value, [influence]))
+            QTimer.singleShot(0, lambda: self.apply_edit(EDIT_SET, value, influences))
         else:
             QTimer.singleShot(0, self.update_table)
 
@@ -1457,6 +2021,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """選択頂点で指定したインフルエンスのウェイトを編集し、表を更新する.
 
         頂点を選択していない場合は何もしない。
+        表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
 
         Args:
             mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
@@ -1470,8 +2035,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
+        influences = [influence for influence in influences if influence not in self.unbound_influences]
+
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1552,18 +2118,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         return int(text) if text else self.default_display_digits
 
-    def set_table_rows(self, object_name, rows):
+    def set_table_rows(self, object_name, rows, unbound_influences=()):
         """スプレッドシートの内容を設定する.
 
-        1 行目は見出しで、左上にオブジェクト名、右に "ウェイト" を置き、編集できないようにする。
+        1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
         2 行目以降に rows を並べる。rows が空なら空欄の行を 1 行置く。
         1 列目のインフルエンス名は空欄の行も含めて編集できないようにする。
+        2 列目のウェイトも空欄なら編集できないようにする。
+        ロックされているインフルエンスの行はグレーにする。
+        表示しているオブジェクトにバインドされていないインフルエンスの行は暗いピンクにする。ロックより優先する。
         セルの選択は解除する。
 
         Args:
             object_name (str): 左上に表示するオブジェクト名
             rows (list[tuple[str, str]]): (インフルエンス名, 平均ウェイト) のリスト
+            unbound_influences (set[str], optional): 表示しているオブジェクトにバインドされていないインフルエンス名. Defaults to ().
         """
+        self.unbound_influences = set(unbound_influences)
+
         # 書き換えたセルの処理 (itemChanged) が内容の設定で呼ばれないようにする
         self.table.blockSignals(True)
         self.table.clearContents()
@@ -1572,9 +2144,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.clearSelection()
         self.table.setRowCount(1 + max(len(rows), 1))
 
-        for column_index, text in enumerate((object_name, "ウェイト")):
+        for column_index, text in enumerate((object_name, "")):
             item = QTableWidgetItem(text)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            item.setBackground(QColor(self.header_row_color))
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
             self.table.setItem(0, column_index, item)
 
         for row_index in range(1, self.table.rowCount()):
@@ -1584,35 +2160,227 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         for row_index, (influence, weight) in enumerate(rows, start=1):
             self.table.item(row_index, 0).setText(influence)
-            self.table.setItem(row_index, 1, QTableWidgetItem(weight))
+            weight_item = QTableWidgetItem(weight)
+
+            # 空欄のウェイトはバインドされていないか表示するオブジェクトが無いので、編集する値が無い
+            if not weight:
+                weight_item.setFlags(weight_item.flags() & ~Qt.ItemIsEditable)
+
+            self.table.setItem(row_index, 1, weight_item)
+
+            if influence in self.unbound_influences:
+                row_color = self.unbound_row_color
+            elif is_influence_locked(influence):
+                row_color = self.locked_row_color
+            else:
+                continue
+
+            for column_index in range(self.table.columnCount()):
+                self.table.item(row_index, column_index).setBackground(QColor(row_color))
+
+                # バインドされていないことが選択中でも分かるようにする
+                if influence in self.unbound_influences:
+                    self.table.item(row_index, column_index).setData(KEEP_BACKGROUND_ROLE, True)
 
         self.table.blockSignals(False)
 
     def get_selected_influences(self):
-        """スプレッドシートで選択しているインフルエンス名のセルの文字列を取得する.
+        """スプレッドシートで選択しているセルの行のインフルエンス名を取得する.
+
+        インフルエンス名のセルとウェイト値のセルのどちらを選択していても、その行のインフルエンスとする。
 
         Returns:
             list[str]: 選択しているインフルエンス名。見出し行と空欄は含まない
         """
-        rows = sorted(set(index.row() for index in self.table.selectedIndexes() if index.column() == 0 and index.row() > 0))
+        rows = sorted(set(index.row() for index in self.table.selectedIndexes() if index.row() > 0))
 
         return [self.table.item(row, 0).text() for row in rows if self.table.item(row, 0) and self.table.item(row, 0).text()]
 
+    def on_table_selection_changed(self):
+        """スプレッドシートの選択をツール内で保持する選択に反映する.
+
+        選択を外したインフルエンスは、ウェイトが 0 などで表から消える場合があるので表を作り直す。
+        """
+        selected_cells = set()
+
+        for index in self.table.selectedIndexes():
+            item = self.table.item(index.row(), 0)
+
+            if index.row() > 0 and item and item.text():
+                selected_cells.add((item.text(), index.column()))
+
+        deselected_influences = set(influence for influence, _ in self.selected_cells) - set(influence for influence, _ in selected_cells)
+        self.selected_cells = selected_cells
+
+        if deselected_influences:
+            QTimer.singleShot(0, self.update_table_after_mouse_release)
+
+    def update_table_after_mouse_release(self):
+        """マウスのボタンを離してから表を作り直す."""
+        # ドラッグで範囲選択している途中に表を作り直すと選択操作が途切れるので、離すまで待つ
+        if QApplication.mouseButtons() != Qt.NoButton:
+            QTimer.singleShot(50, self.update_table_after_mouse_release)
+
+            return
+
+        self.update_table()
+
     def on_table_context_menu(self, pos):
         """スプレッドシートのコンテキストメニューを表示する.
+
+        表でインフルエンスを選択していれば、選択しているインフルエンスを対象にした項目を表示する。
+        選択していなければ、インフルエンスのロックをすべて解除する項目だけを表示する。
+        表示しているオブジェクトにバインドされていないインフルエンスの行を右クリックしたら、インフルエンスを追加する項目だけを表示する。
 
         Args:
             pos (QPoint): 右クリックした位置。スプレッドシートのビューポート座標
         """
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        clicked_item = self.table.itemAt(pos)
+        clicked_influence_item = self.table.item(clicked_item.row(), 0) if clicked_item and clicked_item.row() > 0 else None
+
+        if clicked_influence_item and clicked_influence_item.text() in self.unbound_influences:
+            add_influence_action = menu.addAction("インフルエンスを追加")
+            add_influence_action.triggered.connect(self.on_add_unbound_influences)
+            menu.popup(self.table.viewport().mapToGlobal(pos))
+
+            return
+
+        if not self.get_selected_influences():
+            unlock_all_action = menu.addAction("インフルエンスのロックをすべて解除")
+            unlock_all_action.triggered.connect(self.on_unlock_all_influences)
+            menu.popup(self.table.viewport().mapToGlobal(pos))
+
+            return
+
         select_action = menu.addAction("ジョイントを選択")
         select_action.triggered.connect(self.on_select_influences)
         select_vertices_action = menu.addAction("影響頂点を選択")
         select_vertices_action.triggered.connect(self.on_select_influenced_vertices)
         zero_unselected_action = menu.addAction("非選択頂点を0にする")
         zero_unselected_action.triggered.connect(self.on_zero_unselected_vertices)
+        lock_selected_action = menu.addAction("選択インフルエンスをロック")
+        lock_selected_action.triggered.connect(self.on_lock_selected_influences)
+        lock_unselected_action = menu.addAction("非選択インフルエンスをロック")
+        lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
+        replace_action = menu.addAction("インフルエンスの置換")
+        replace_action.triggered.connect(self.on_replace_influences)
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def on_replace_influences(self, *args):
+        """表示しているオブジェクトで、スプレッドシートで選択しているインフルエンスを置換前に入れたインフルエンスの置換ダイアログを開く.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+            cmds.warning("skinCluster を持つメッシュが表示されていません")
+
+            return
+
+        influences = [influence for influence in self.get_selected_influences() if influence not in self.unbound_influences]
+        dialog = ReplaceInfluenceDialog(self.table_object, self.table_vertex_indices, influences, self.move_influence_weights, self)
+        dialog.show()
+
+    @deco.undo_chunk
+    def move_influence_weights(self, obj, vertex_indices, pairs, influences_to_add):
+        """インフルエンスの置換ダイアログで指定したとおりにウェイトを移し、表を更新する.
+
+        Args:
+            obj (str): ウェイトを移すメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス。None なら全頂点
+            pairs (list[tuple[str, str]]): (移し元, 移し先) のインフルエンスのフルパス
+            influences_to_add (list[str]): ウェイトを移す前に skinCluster に追加するインフルエンスのフルパス
+        """
+        if influences_to_add:
+            _add_influences(_get_skincluster(obj), influences_to_add)
+
+        move_weights(obj, vertex_indices, pairs)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_add_unbound_influences(self, *args):
+        """スプレッドシートで選択しているインフルエンスのうちバインドされていないものを、表示しているオブジェクトにウェイト 0 で追加する.
+
+        既存のウェイトは変更しない。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        influences = [influence for influence in self.get_selected_influences() if influence in self.unbound_influences and cmds.objExists(influence)]
+
+        if not influences or self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), influences)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_table_cell_double_clicked(self, row, column):
+        """インフルエンス名のセルをダブルクリックしたら、そのインフルエンスのロックを切り替える.
+
+        Args:
+            row (int): ダブルクリックしたセルの行
+            column (int): ダブルクリックしたセルの列
+        """
+        item = self.table.item(row, 0)
+
+        if column != 0 or row == 0 or not item or not item.text():
+
+            return
+
+        set_influences_locked([item.text()], not is_influence_locked(item.text()))
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_lock_selected_influences(self, *args):
+        """スプレッドシートで選択しているインフルエンスをロックする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        set_influences_locked(self.get_selected_influences(), True)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_lock_unselected_influences(self, *args):
+        """表示しているオブジェクトのインフルエンスのうち、スプレッドシートで選択していないものをすべてロックする.
+
+        表に表示していないインフルエンスもロックする。選択しているインフルエンスはロックを解除する。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        selected_influences = self.get_selected_influences()
+        selected_paths = cmds.ls(selected_influences, long=True)
+        influences = cmds.skinCluster(_get_skincluster(self.table_object), q=True, influence=True)
+        unselected_influences = [influence for influence in influences if cmds.ls(influence, long=True)[0] not in selected_paths]
+
+        set_influences_locked(unselected_influences, True)
+        set_influences_locked(selected_influences, False)
+        self.update_table()
+
+    @deco.undo_chunk
+    def on_unlock_all_influences(self, *args):
+        """シーンのすべての skinCluster のインフルエンスのロックを解除する.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        influences = set()
+
+        for skincluster in cmds.ls(type="skinCluster"):
+            influences.update(cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True))
+
+        set_influences_locked(sorted(influences), False)
+        self.update_table()
 
     def on_select_influences(self, *args):
         """スプレッドシートで選択しているインフルエンスをシーンで選択する.
@@ -1623,7 +2391,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = [influence for influence in self.get_selected_influences() if cmds.objExists(influence)]
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1640,7 +2407,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = self.get_selected_influences()
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1678,7 +2444,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         influences = self.get_selected_influences()
 
         if not influences:
-            cmds.warning("インフルエンス名のセルを選択してください")
 
             return
 
@@ -1710,7 +2475,50 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             event (QResizeEvent): リサイズイベント
         """
         super(NN_ToolWindow, self).resizeEvent(event)
+        self.reset_button.setFixedWidth(self.width() // 3)
         self.settings.setValue("geometry", self.saveGeometry())
+
+    def eventFilter(self, watched, event):
+        """スプレッドシートの幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+
+        Args:
+            watched (QObject): イベントの送り先
+            event (QEvent): イベント
+
+        Returns:
+            bool: イベントを処理済みにするなら True
+        """
+        if watched is self.table and event.type() == QEvent.Resize and event.oldSize().width() >= 0:
+            delta = event.size().width() - event.oldSize().width()
+
+            # この時点ではビューポートの幅が古いので、on_column_resized で 2 列目を合わせない
+            self.is_adjusting_columns = True
+            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), self.table.columnWidth(0) + delta))
+            self.is_adjusting_columns = False
+
+        return super(NN_ToolWindow, self).eventFilter(watched, event)
+
+    def on_column_resized(self, index, old_size, new_size):
+        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減する.
+
+        2 列目が最小幅になるところまでしか 1 列目を広げない。
+
+        Args:
+            index (int): 幅が変わった列
+            old_size (int): 変わる前の幅
+            new_size (int): 変わった後の幅
+        """
+        if index != 0 or self.is_adjusting_columns:
+
+            return
+
+        viewport_width = self.table.viewport().width()
+        minimum_width = self.table.horizontalHeader().minimumSectionSize()
+
+        self.is_adjusting_columns = True
+        self.table.setColumnWidth(0, min(new_size, viewport_width - minimum_width))
+        self.table.setColumnWidth(1, viewport_width - self.table.columnWidth(0))
+        self.is_adjusting_columns = False
 
     def on_copy(self, *args):
         """選択オブジェクトをウェイトの転送元として保存する."""
@@ -1718,7 +2526,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
     @deco.undo_chunk
     def on_paste(self, *args):
-        """Copy したオブジェクトの先頭から選択オブジェクトへウェイトを転送する."""
+        """Copy したオブジェクトの先頭から選択オブジェクトへウェイトを転送する.
+
+        コンポーネントを選択していれば、バインド済みのオブジェクトにはその頂点だけに転送する。未バインドならメッシュ全体に転送する。
+        """
         if not self.copied_objects:
             cmds.warning("Copy されたオブジェクトがありません")
 
@@ -1731,14 +2542,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        targets = cmds.ls(selection=True, objectsOnly=True, long=True)
+        selections = get_selected_objects_and_vertices()
 
-        if not targets:
+        if not selections:
             cmds.warning("転送先のオブジェクトを選択してください")
 
             return
 
-        transfer_weight(source, targets)
+        transfer_weight(source, [obj for obj, _ in selections], dict(selections))
 
     @deco.undo_chunk
     def on_transfer(self, *args):
