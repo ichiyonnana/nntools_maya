@@ -1215,6 +1215,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         if self.rb_sort_by_weight.isChecked():
             weights.sort(key=lambda x: x[1], reverse=True)
+        elif self.rb_sort_by_full_path.isChecked():
+            weights.sort(key=lambda x: (cmds.ls(x[0], long=True) or [x[0]])[0].lower())
         else:
             weights.sort(key=lambda x: x[0].lower())
 
@@ -1258,11 +1260,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.rb_sort_by_weight = QRadioButton("ウェイト順")
         self.rb_sort_by_name = QRadioButton("名前順")
+        self.rb_sort_by_full_path = QRadioButton("フルパス順")
         self.rb_sort_by_weight.setChecked(True)
 
         sort_group = QButtonGroup(self)
         sort_group.addButton(self.rb_sort_by_weight)
         sort_group.addButton(self.rb_sort_by_name)
+        sort_group.addButton(self.rb_sort_by_full_path)
 
         self.cb_hide_zero = QCheckBox("ゼロを非表示")
         self.cb_apply_to_added_influences = QCheckBox("追加インフルエンスにも適用")
@@ -1270,6 +1274,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # toggled は切り替えで 2 つのボタンから発行されるので、クリックした方だけが発行する clicked を使う
         self.rb_sort_by_name.clicked.connect(self.update_table)
         self.rb_sort_by_weight.clicked.connect(self.update_table)
+        self.rb_sort_by_full_path.clicked.connect(self.update_table)
         self.cb_hide_zero.toggled.connect(self.update_table)
 
         self.cb_lock_table = QCheckBox("表示をロック")
@@ -1291,10 +1296,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         display_grid.setSpacing(spacing)
         display_grid.setColumnStretch(0, 1)
         display_grid.setColumnStretch(1, 1)
+        display_grid.setColumnStretch(2, 1)
         display_grid.addWidget(self.rb_sort_by_weight, 0, 0)
         display_grid.addWidget(self.rb_sort_by_name, 0, 1)
+        display_grid.addWidget(self.rb_sort_by_full_path, 0, 2)
         display_grid.addWidget(self.cb_hide_zero, 1, 0)
-        display_grid.addWidget(self.cb_apply_to_added_influences, 1, 1)
+        display_grid.addWidget(self.cb_apply_to_added_influences, 1, 1, 1, 2)
         display_grid.addWidget(self.cb_lock_table, 2, 0)
         column.addLayout(display_grid)
 
@@ -1453,7 +1460,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             dict[str, dict[str, QRadioButton]]: 設定ファイルのキーと、値とラジオボタンの対応。各グループの先頭が初期値
         """
         return {
-            "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name},
+            "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name, "full_path": self.rb_sort_by_full_path},
             "edit_mode": {EDIT_SET: self.rb_edit_set, EDIT_ADD: self.rb_edit_add, EDIT_ADD_PERCENT: self.rb_edit_add_percent},
             "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_NONE: self.rb_normalize_none},
             }
