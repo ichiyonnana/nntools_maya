@@ -1133,7 +1133,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         ただし表示しているオブジェクトの頂点を選択していれば、その頂点の平均にする。
         作り直しで行が並び替わっても、選択していたインフルエンスを名前で選択し直す。
         表示をロックしている場合、選択しているインフルエンスはウェイトが 0 でも表から省かない。
-        フィルタパターンを入力していれば、名前がマッチするものだけを表示する。
+        肯定フィルタを入力していれば、名前がマッチするものだけを表示する。
+        否定フィルタを入力していれば、名前がマッチするものを表示しない。
         追加パターンにマッチする名前のバインド済みジョイントは、フィルタやゼロの非表示によらず表示する。
         選択で表示するオブジェクトが決まったとき、正規化しないを選んでいても、その skinCluster の正規化が None 以外なら正規化対象を全部に戻す。
 
@@ -1198,14 +1199,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         for influence in added_influences | kept_influences:
             weight_by_name.setdefault(influence, 0.0)
 
-        filter_regex = _compile_pattern(self.le_filter_pattern.text())
+        include_regex = _compile_pattern(self.le_include_pattern.text())
+        exclude_regex = _compile_pattern(self.le_exclude_pattern.text())
         hide_zero = self.cb_hide_zero.isChecked()
         apply_to_added = self.cb_apply_to_added_influences.isChecked()
         weights = []
 
         for influence, weight in weight_by_name.items():
             if influence not in kept_influences:
-                if filter_regex and not filter_regex.search(nu.get_basename(influence)):
+                if include_regex and not include_regex.search(nu.get_basename(influence)):
+                    continue
+
+                if exclude_regex and exclude_regex.search(nu.get_basename(influence)):
                     continue
 
                 if hide_zero and weight == 0.0 and (apply_to_added or influence not in added_influences):
@@ -1305,6 +1310,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         display_grid.addWidget(self.cb_lock_table, 2, 0)
         column.addLayout(display_grid)
 
+        self.le_include_pattern = QLineEdit()
+        self.le_exclude_pattern = QLineEdit()
+        self.le_add_pattern = QLineEdit()
+
+        pattern_grid = QGridLayout()
+        pattern_grid.setSpacing(spacing)
+        pattern_grid.addWidget(QLabel("肯定フィルタ"), 0, 0)
+        pattern_grid.addWidget(self.le_include_pattern, 0, 1)
+        pattern_grid.addWidget(QLabel("否定フィルタ"), 1, 0)
+        pattern_grid.addWidget(self.le_exclude_pattern, 1, 1)
+        pattern_grid.addWidget(QLabel("追加パターン"), 2, 0)
+        pattern_grid.addWidget(self.le_add_pattern, 2, 1)
+        column.addLayout(pattern_grid)
+
+        self.le_include_pattern.textChanged.connect(self.update_table)
+        self.le_exclude_pattern.textChanged.connect(self.update_table)
+        self.le_add_pattern.textChanged.connect(self.update_table)
+
         self.table = QTableWidget(0, 2)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
 
@@ -1345,20 +1368,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.cb_influence_parent.toggled.connect(self.update_table)
         self.cb_influence_child.toggled.connect(self.update_table)
         column.addLayout(checkbox_grid)
-
-        self.le_filter_pattern = QLineEdit()
-        self.le_add_pattern = QLineEdit()
-
-        pattern_grid = QGridLayout()
-        pattern_grid.setSpacing(spacing)
-        pattern_grid.addWidget(QLabel("フィルタパターン"), 0, 0)
-        pattern_grid.addWidget(self.le_filter_pattern, 0, 1)
-        pattern_grid.addWidget(QLabel("追加パターン"), 1, 0)
-        pattern_grid.addWidget(self.le_add_pattern, 1, 1)
-        column.addLayout(pattern_grid)
-
-        self.le_filter_pattern.textChanged.connect(self.update_table)
-        self.le_add_pattern.textChanged.connect(self.update_table)
 
         column.addWidget(self.create_separator())
         column.addWidget(QLabel("編集モード"))
@@ -1518,7 +1527,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.apply_settings(settings)
 
     def save_settings(self, *args):
-        """UI の設定を設定ファイルに保存する. フィルタパターン・追加パターン・表示をロックは保存しない.
+        """UI の設定を設定ファイルに保存する. 肯定フィルタ・否定フィルタ・追加パターン・表示をロックは保存しない.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -1555,14 +1564,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
-        """UI を初期値に戻す. 保存しないフィルタパターン・追加パターン・表示をロックも戻す.
+        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックも戻す.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         self.apply_settings(self.get_default_settings())
         self.cb_lock_table.setChecked(False)
-        self.le_filter_pattern.setText("")
+        self.le_include_pattern.setText("")
+        self.le_exclude_pattern.setText("")
         self.le_add_pattern.setText("")
         self.save_settings()
 
