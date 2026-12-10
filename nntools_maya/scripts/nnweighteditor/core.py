@@ -1643,9 +1643,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.show()
 
-        half_width = self.table.viewport().width() // 2
-        self.table.setColumnWidth(0, half_width)
-        self.table.setColumnWidth(1, self.table.viewport().width() - half_width)
+        self.restore_column_widths()
 
         # ウィンドウを親にしてウィンドウと一緒に破棄されるようにする
         cmds.scriptJob(event=["SelectionChanged", self.update_table], parent=window_name)
@@ -2207,7 +2205,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_normalize_joint.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
-        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックも戻す.
+        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックと、スプレッドシートの列幅も戻す.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -2222,6 +2220,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 初期値の正規化対象は全部なので、正規化しないで None にした skinCluster を戻す
         self.restore_normalization()
         self.update_table()
+
+        self.settings.remove("weight_column_width")
+        self.restore_column_widths()
 
     def create_separator(self):
         """グループの区切りの水平線を作成する.
@@ -2947,6 +2948,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """スプレッドシートの表示領域の幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
 
         表示領域の幅は、ウィンドウの幅のほかに、行数の桁が変わって行番号の幅が変わったときにも変わる。
+        1 列目が最小幅になったら 2 列目を縮める。
 
         Args:
             watched (QObject): イベントの送り先
@@ -2956,15 +2958,36 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             bool: イベントを処理済みにするなら True
         """
         if event.type() == QEvent.Resize and watched is self.table.viewport():
-            # 2 列目の幅を保つため、on_column_resized で 2 列目を合わせない
-            self.is_adjusting_columns = True
-            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), event.size().width() - self.table.columnWidth(1)))
-            self.is_adjusting_columns = False
+            self.set_weight_column_width(self.table.columnWidth(1), event.size().width())
 
         return super(NN_ToolWindow, self).eventFilter(watched, event)
 
+    def restore_column_widths(self):
+        """保存した列幅にする. 保存していなければ 2 列を均等にする.
+
+        ウィンドウの幅を変えても保たれる 2 列目の幅を保存しているので、1 列目は残りの幅にする。
+        """
+        viewport_width = self.table.viewport().width()
+        saved_width = self.settings.value("weight_column_width")
+        self.set_weight_column_width(viewport_width - viewport_width // 2 if saved_width is None else int(saved_width), viewport_width)
+
+    def set_weight_column_width(self, weight_column_width, viewport_width):
+        """2 列目の幅を設定し、1 列目を残りの幅にする. どちらの列も最小幅より狭くしない. 列幅は保存しない.
+
+        Args:
+            weight_column_width (int): 2 列目の幅
+            viewport_width (int): スプレッドシートの表示領域の幅
+        """
+        minimum_width = self.table.horizontalHeader().minimumSectionSize()
+        weight_column_width = max(minimum_width, min(weight_column_width, viewport_width - minimum_width))
+
+        self.is_adjusting_columns = True
+        self.table.setColumnWidth(0, max(minimum_width, viewport_width - weight_column_width))
+        self.table.setColumnWidth(1, weight_column_width)
+        self.is_adjusting_columns = False
+
     def on_column_resized(self, index, old_size, new_size):
-        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減する.
+        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減し、列幅を保存する.
 
         2 列目が最小幅になるところまでしか 1 列目を広げない。
 
@@ -2984,6 +3007,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.setColumnWidth(0, min(new_size, viewport_width - minimum_width))
         self.table.setColumnWidth(1, viewport_width - self.table.columnWidth(0))
         self.is_adjusting_columns = False
+
+        self.settings.setValue("weight_column_width", self.table.columnWidth(1))
 
     def on_copy(self, *args):
         """選択オブジェクトをウェイトの転送元として保存する."""
