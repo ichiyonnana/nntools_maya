@@ -13,12 +13,12 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
     from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
     from PySide6.QtGui import QIntValidator, QColor, QPen, QPainter
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
     from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
     from PySide2.QtGui import QIntValidator, QColor, QPen, QPainter
 
@@ -1155,6 +1155,57 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+class WeightMonitor(object):
+    """1 つの skinCluster のウェイトの変更を監視する."""
+
+    def __init__(self, on_changed):
+        """コンストラクタ.
+
+        Args:
+            on_changed (function): ウェイトが変更されるたびに引数なしで呼ぶ関数。1 回の操作で頂点の数だけ呼ばれることがある
+        """
+        self.on_changed = on_changed
+        self.callback_id = None
+        self.node_handle = None
+        self.weight_attributes = ()
+
+    def start(self, skincluster):
+        """監視を始める. 別の skinCluster を監視していれば付け替える.
+
+        Args:
+            skincluster (str): 監視する skinCluster
+        """
+        node = om.MGlobal.getSelectionListByName(skincluster).getDependNode(0)
+
+        if self.callback_id is not None and self.node_handle.isValid() and self.node_handle.object() == node:
+
+            return
+
+        self.stop()
+
+        fn_node = om.MFnDependencyNode(node)
+        self.weight_attributes = (fn_node.attribute("weightList"), fn_node.attribute("weights"))
+        self.node_handle = om.MObjectHandle(node)
+        self.callback_id = om.MNodeMessage.addNodeDirtyPlugCallback(node, self.on_plug_dirty)
+
+    def stop(self):
+        """監視をやめる."""
+        if self.callback_id is not None:
+            om.MMessage.removeCallback(self.callback_id)
+            self.callback_id = None
+
+    def on_plug_dirty(self, node, plug, client_data):
+        """skinCluster のプラグが変更されたときのコールバック. ジョイントの移動などウェイト以外の変更は無視する.
+
+        Args:
+            node (om.MObject): skinCluster
+            plug (om.MPlug): 変更されたプラグ
+            client_data (object): 使わない
+        """
+        if plug.attribute() in self.weight_attributes:
+            self.on_changed()
+
+
 class WeightTableDelegate(QStyledItemDelegate):
     """スプレッドシートのセルを描画する.
 
@@ -1436,6 +1487,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 列幅をプログラムから変えている間は、列幅の変更による 2 列目の調整をしない
         self.is_adjusting_columns = False
 
+        # ウェイトが変更されてから表を更新するまで True
+        self.is_weight_update_pending = False
+
+        # ウィンドウが破棄されるときには self のメソッドを呼べないので、監視の解除は self を介さずに行う
+        weight_monitor = WeightMonitor(self.on_weights_changed)
+        self.weight_monitor = weight_monitor
+        self.destroyed.connect(lambda *args: weight_monitor.stop())
+
     def create(self):
         """ウィンドウの作成と表示."""
         # resize で resizeEvent が保存値を上書きする前に読んでおく
@@ -1519,9 +1578,17 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             self.set_table_rows("", [(influence, "") for influence in influences])
             self.restore_table_selection()
+            self.update_weight_monitor()
 
             return
 
+        self.update_table_rows()
+        self.update_weight_monitor()
+
+    def update_table_rows(self):
+        """表示しているオブジェクトの現在のウェイトでスプレッドシートの行を作り直す. シーンは変更しない."""
+        self.is_weight_update_pending = False
+        selected_influences = set(influence for influence, _ in self.selected_cells)
         obj = self.table_object
         average_weights = get_average_weights(obj, self.table_vertex_indices)
         weight_by_name = {influence: weight for influence, weight, _ in average_weights}
@@ -1592,6 +1659,49 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
         self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
+
+    def update_weight_monitor(self):
+        """リアルタイム更新が有効なら表示しているオブジェクトの skinCluster を監視し、そうでなければ監視をやめる."""
+        skincluster = None
+
+        # ウィンドウは閉じても隠れるだけで、選択の変更による表の更新は続く
+        if self.cb_realtime_update.isChecked() and self.isVisible() and self.table_object is not None:
+            skincluster = _get_skincluster(self.table_object)
+
+        if skincluster:
+            self.weight_monitor.start(skincluster)
+        else:
+            self.weight_monitor.stop()
+
+    def on_weights_changed(self):
+        """監視している skinCluster のウェイトが変更されたら、操作が終わってから 1 回だけ表を更新する."""
+        if self.is_weight_update_pending:
+
+            return
+
+        self.is_weight_update_pending = True
+        QTimer.singleShot(0, self.update_table_after_weight_change)
+
+    def update_table_after_weight_change(self):
+        """ウェイトの変更を表に反映する. マウスのボタンを押している間とセルの入力中は待つ."""
+        # 待っている間に別の操作で表が更新されたか、監視をやめた
+        if not self.is_weight_update_pending or self.weight_monitor.callback_id is None:
+            self.is_weight_update_pending = False
+
+            return
+
+        # ペイントのストローク中に更新を繰り返したり、入力中のセルを消したりしないようにする
+        if QApplication.mouseButtons() != Qt.NoButton or self.table.state() == QAbstractItemView.EditingState:
+            QTimer.singleShot(50, self.update_table_after_weight_change)
+
+            return
+
+        if self.table_object is None or not cmds.objExists(self.table_object):
+            self.is_weight_update_pending = False
+
+            return
+
+        self.update_table_rows()
 
     def restore_table_selection(self):
         """ツール内で保持している選択を、スプレッドシートのセルにインフルエンス名で選択し直す."""
@@ -1811,11 +1921,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addWidget(self.create_separator())
 
+        self.cb_realtime_update = QCheckBox("リアルタイム更新")
+        self.cb_realtime_update.setChecked(True)
+        self.cb_realtime_update.toggled.connect(self.update_table)
+
         self.reset_button = QPushButton("UIをリセット")
         self.reset_button.clicked.connect(self.on_reset_ui)
 
         reset_row = QHBoxLayout()
         reset_row.addLayout(display_digits_row)
+        reset_row.addWidget(self.cb_realtime_update)
         reset_row.addStretch()
         reset_row.addWidget(self.reset_button)
         column.addLayout(reset_row)
@@ -1827,7 +1942,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """設定を保存するチェックボックスを取得する.
 
         Returns:
-            dict[str, QCheckBox]: 設定ファイルのキーとチェックボックス。初期値はすべてチェックなし
+            dict[str, QCheckBox]: 設定ファイルのキーとチェックボックス。初期値はリアルタイム更新だけチェックあり
         """
         return {
             "hide_zero": self.cb_hide_zero,
@@ -1838,6 +1953,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             "deform_influence": self.cb_deform_influence,
             "deform_influence_parent": self.cb_deform_influence_parent,
             "round_after_edit": self.cb_round_after_edit,
+            "realtime_update": self.cb_realtime_update,
             }
 
     def get_saved_radio_groups(self):
@@ -1859,6 +1975,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             dict: 設定ファイルと同じ形式の初期値
         """
         settings = {key: False for key in self.get_saved_checkboxes()}
+        settings["realtime_update"] = True
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
 
@@ -2544,6 +2661,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             return
 
         self.update_table()
+
+    def closeEvent(self, event):
+        """ウィンドウを閉じたらウェイトの監視をやめる.
+
+        Args:
+            event (QCloseEvent): クローズイベント
+        """
+        self.weight_monitor.stop()
+        super(NN_ToolWindow, self).closeEvent(event)
 
     def moveEvent(self, event):
         """ウィンドウ位置の保存.
