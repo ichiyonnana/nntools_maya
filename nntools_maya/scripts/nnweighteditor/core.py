@@ -13,14 +13,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide6.QtGui import QIntValidator, QColor, QPen
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
+    from PySide6.QtGui import QIntValidator, QColor, QPen, QPainter
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide2.QtGui import QIntValidator, QColor, QPen
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
+    from PySide2.QtGui import QIntValidator, QColor, QPen, QPainter
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -43,6 +43,8 @@ EDIT_ROUND = "round"
 # 正規化対象
 NORMALIZE_ALL = "all"
 NORMALIZE_PARENT = "parent"
+NORMALIZE_CHILD = "child"
+NORMALIZE_SPECIFIED = "specified"
 NORMALIZE_NONE = "none"
 
 # 編集後に丸める単位の桁数
@@ -51,8 +53,20 @@ ROUND_DIGITS = 2
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
 
+# 親・子の表の「微細なウェイト値を付与」で設定するウェイト
+TINY_WEIGHT = 0.001
+
 # スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
 KEEP_BACKGROUND_ROLE = Qt.UserRole + 1
+
+# 全頂点のウェイトが一致していれば True、平均値なら False を入れるデータのロール。ウェイトが空欄のセルには入れない
+UNIFORM_ROLE = Qt.UserRole + 2
+
+# セルに表示しているジョイントのフルパスを入れるデータのロール
+JOINT_PATH_ROLE = Qt.UserRole + 3
+
+# 頂点間のウェイトの差がこの値以下なら一致しているとみなす
+UNIFORM_TOLERANCE = 0.0000001
 
 
 def _get_skincluster(obj):
@@ -246,14 +260,15 @@ def _get_skin_function_set(obj):
 
 
 def get_average_weights(obj, vertex_indices=None):
-    """インフルエンスごとのウェイトの平均値を取得する
+    """インフルエンスごとのウェイトの平均値と、全頂点のウェイトが一致しているかを取得する
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int], optional): 平均を取る頂点のインデックス。省略時は全頂点. Defaults to None.
 
     Returns:
-        list[tuple[str, float]]: (インフルエンス名, 平均ウェイト) のリスト。メッシュでないか skinCluster が無ければ空
+        list[tuple[str, float, bool]]: (インフルエンス名, 平均ウェイト, 全頂点のウェイトの差が UNIFORM_TOLERANCE 以下なら True) のリスト。
+            メッシュでないか skinCluster が無ければ空
     """
     if not is_skinned_mesh(obj):
 
@@ -280,7 +295,13 @@ def get_average_weights(obj, vertex_indices=None):
     weights = list(weights)
     influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
 
-    return [(influences[i], sum(weights[i::influence_count]) / vertex_count) for i in range(influence_count)]
+    result = []
+
+    for i, influence in enumerate(influences):
+        column = weights[i::influence_count]
+        result.append((influence, sum(column) / vertex_count, max(column) - min(column) <= UNIFORM_TOLERANCE))
+
+    return result
 
 
 def get_influenced_vertices(obj, influences):
@@ -332,6 +353,26 @@ def _get_ancestor_joints(node):
         parents = cmds.listRelatives(parents[0], parent=True, fullPath=True)
 
     return ancestors
+
+
+def _get_child_joints(node):
+    """子のジョイントを取得する。間にジョイント以外のノードがあれば、その下で最初に見つかるジョイントを子とする
+
+    Args:
+        node (str): ノード名
+
+    Returns:
+        list[str]: 子のジョイントのフルパス
+    """
+    joints = []
+
+    for child in cmds.listRelatives(node, children=True, type="transform", fullPath=True) or []:
+        if cmds.objectType(child) == "joint":
+            joints.append(child)
+        else:
+            joints.extend(_get_child_joints(child))
+
+    return joints
 
 
 def _ask_full_weight_destination(influence, bound_influences):
@@ -595,16 +636,110 @@ def _round_weights(row, normalize, locked_columns):
     return row
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights):
+def _find_joints(name):
+    """入力された名前に一致するジョイントを探す
+
+    Args:
+        name (str): ジョイント名。入力途中などで不正な名前でもよい
+
+    Returns:
+        list[str]: ジョイントのフルパス。空か不正な名前なら空
+    """
+    if not name:
+
+        return []
+
+    try:
+
+        return cmds.ls(name, type="joint", long=True)
+
+    except RuntimeError:
+        # 末尾が : の名前や空白を含む名前など、ノード名として解釈できない
+
+        return []
+
+
+def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normalize_joint):
+    """正規化対象が親のみ・子のみ・指定のときに、各インフルエンスが増減分をやり取りする相手を求める
+
+    相手がいないインフルエンスは警告を出して省く。
+
+    Args:
+        influence_paths (list[str]): 編集するインフルエンスのフルパス
+        bound_paths (list[str]): skinCluster のインフルエンスのフルパス
+        normalize_mode (str): 正規化対象。NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED
+        normalize_joint (str): NORMALIZE_SPECIFIED で相手にするジョイント名
+
+    Returns:
+        dict[str, list[str]]: インフルエンスのフルパスをキー、相手のジョイントのフルパスのリストを値とする辞書。子のみ以外の相手は 1 つ
+    """
+    partners_by_influence = {}
+
+    if normalize_mode == NORMALIZE_SPECIFIED:
+        specified_joints = _find_joints(normalize_joint)
+
+        if len(specified_joints) != 1:
+            cmds.warning("正規化対象に指定したジョイントが%sため編集しません: %s" % ("複数ある" if specified_joints else "見つからない", normalize_joint))
+
+            return {}
+
+        if specified_joints[0] not in bound_paths:
+            cmds.warning("正規化対象に指定した %s がバインドされていないため編集しません" % specified_joints[0])
+
+            return {}
+
+    for path in influence_paths:
+        if normalize_mode == NORMALIZE_CHILD:
+            partners = [child for child in _get_child_joints(path) if child in bound_paths and not is_influence_locked(child)]
+
+            if not partners:
+                cmds.warning("%s にバインド済みでロックされていない子のジョイントが無いため編集しません" % path)
+                continue
+
+        elif normalize_mode == NORMALIZE_SPECIFIED:
+            partners = specified_joints
+
+            if path == partners[0]:
+                cmds.warning("%s は正規化対象に指定したジョイント自身のため編集しません" % path)
+                continue
+
+            if is_influence_locked(partners[0]):
+                cmds.warning("正規化対象に指定した %s がロックされているため編集しません" % partners[0])
+                continue
+
+        else:
+            partners = _get_ancestor_joints(path)[:1]
+
+            if not partners:
+                cmds.warning("%s に親のジョイントが無いため編集しません" % path)
+                continue
+
+            if partners[0] not in bound_paths:
+                cmds.warning("%s の親 %s がバインドされていないため編集しません" % (path, partners[0]))
+                continue
+
+            if is_influence_locked(partners[0]):
+                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, partners[0]))
+                continue
+
+        partners_by_influence[path] = partners
+
+    return partners_by_influence
+
+
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
     正規化対象が全部なら、編集対象の合計が 1.0 以上の場合は編集対象だけで 1.0 になるよう割り、
     1.0 未満の場合は残りを編集対象以外に現在の比率で配分する。
     正規化対象が親のみなら、増減分を各インフルエンスの親（最も近い祖先のジョイント）とやり取りし、親のウェイトが 0 になったらそれ以上増やさない。
-    skinCluster に無いインフルエンスと親は追加する。
+    正規化対象が指定なら、親の代わりに normalize_joint とやり取りする。
+    正規化対象が子のみなら、skinCluster にあってロックされていない子のジョイントと、子の現在のウェイトの比率でやり取りする。
+    子のウェイトの合計が 0 になったらそれ以上増やさない。減らすときに相手の子が複数あってウェイトがすべて 0 なら、配分先が決まらないので編集しない。
+    skinCluster に無いインフルエンスは追加する。やり取りする相手の親・子・normalize_joint は追加せず、skinCluster に無ければそのインフルエンスを編集しない。
     ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
-    親のみで親がロックされているインフルエンスは編集しない。
+    親のみで親がロックされているインフルエンス、指定で normalize_joint がロックされているインフルエンスは編集しない。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -612,35 +747,28 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         influences (list[str]): 編集するインフルエンス名
         mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
         value (float): 設定・加算する値
-        normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_NONE
+        normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         round_weights (bool): True なら編集後に全インフルエンスのウェイトを丸める
+        normalize_joint (str, optional): 正規化対象が指定のときにウェイトをやり取りするジョイント名. Defaults to None.
 
     Returns:
-        bool: 親のウェイトが足りずに増やせなかった頂点があれば True
+        tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
     """
     skincluster = _get_skincluster(obj)
     influence_paths = [path for path in cmds.ls(influences, long=True) if not is_influence_locked(path)]
-    parent_by_influence = {}
+    bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
+    uses_partners = normalize_mode in (NORMALIZE_PARENT, NORMALIZE_CHILD, NORMALIZE_SPECIFIED)
+    partners_by_influence = {}
 
-    if normalize_mode == NORMALIZE_PARENT:
-        for path in influence_paths:
-            ancestors = _get_ancestor_joints(path)
-
-            if not ancestors:
-                cmds.warning("%s に親のジョイントが無いため編集しません" % path)
-            elif is_influence_locked(ancestors[0]):
-                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, ancestors[0]))
-            else:
-                parent_by_influence[path] = ancestors[0]
-
-        influence_paths = list(parent_by_influence)
+    if uses_partners:
+        partners_by_influence = _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normalize_joint)
+        influence_paths = list(partners_by_influence)
 
     if not influence_paths:
 
-        return False
+        return False, False
 
-    bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
-    missing = [path for path in dict.fromkeys(influence_paths + list(parent_by_influence.values())) if path not in bound_paths]
+    missing = [path for path in influence_paths if path not in bound_paths]
 
     if missing:
         _add_influences(skincluster, missing)
@@ -649,7 +777,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     influence_dps = fn_skin.influenceObjects()
     column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
     target_columns = [column_by_path[path] for path in influence_paths]
-    parent_columns = {column_by_path[path]: column_by_path[parent] for path, parent in parent_by_influence.items()}
+    partner_columns = {column_by_path[path]: [column_by_path[partner] for partner in partners] for path, partners in partners_by_influence.items()}
 
     fn_comp = om.MFnSingleIndexedComponent()
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
@@ -660,6 +788,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
     other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
     limited = False
+    undistributed = False
 
     for v in range(len(vertex_indices)):
         start = v * influence_count
@@ -686,17 +815,37 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 scale = (available - target_sum) / other_sum
                 row = [new_values[c] if c in new_values else row[c] if c in locked_columns else row[c] * scale for c in range(influence_count)]
 
-        elif normalize_mode == NORMALIZE_PARENT:
+        elif uses_partners:
+            skipped_count = 0
+
             for c in target_columns:
-                parent_column = parent_columns[c]
+                columns = partner_columns[c]
+                partner_sum = sum(row[p] for p in columns)
                 delta = new_values[c] - row[c]
 
-                if delta > row[parent_column]:
-                    delta = row[parent_column]
-                    limited = True
+                if delta > partner_sum:
+                    # 浮動小数点の誤差による不足は、足りなかったとはみなさない
+                    limited = limited or delta - partner_sum >= PRUNE_THRESHOLD
+                    delta = partner_sum
+
+                if len(columns) > 1 and delta < 0.0 and partner_sum == 0.0:
+                    undistributed = True
+                    skipped_count += 1
+                    continue
 
                 row[c] += delta
-                row[parent_column] -= delta
+
+                if len(columns) == 1:
+                    row[columns[0]] -= delta
+                elif partner_sum > 0.0:
+                    scale = (partner_sum - delta) / partner_sum
+
+                    for p in columns:
+                        row[p] *= scale
+
+            # 編集しなかった頂点は丸めもしない
+            if skipped_count == len(target_columns):
+                continue
 
         else:
             for c in target_columns:
@@ -711,7 +860,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
-    return limited
+    return limited, undistributed
 
 
 def _modify_vertex_weights(obj, vertex_indices, modify):
@@ -995,6 +1144,28 @@ def _restore_weights(obj, backup, vertex_indices=None):
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
+def _snapshot_weights(obj, skincluster):
+    """現在のウェイトを snapshotState で保存し、Undo / Redo でここを通るときに復元されるようにする
+
+    Undo できない編集の前後でそれぞれ呼ぶ。
+    skinCluster の正規化が Interactive のまま復元すると Maya が正規化し直して警告を出すので、復元の間も None になるよう保存の前後で切り替える。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        skincluster (str): obj の skinCluster
+    """
+    normalize_attr = skincluster + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    cmds.snapshotState(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
+
+
 def transfer_weight(source, targets, vertex_indices_by_target=None):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
@@ -1075,6 +1246,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                 else:
                     target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
+                # deformerWeights のインポートは Undo してもウェイトが元に戻らない
+                _snapshot_weights(target, target_skincluster)
+
                 cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
                 _clear_weights_except(target, target_skincluster, influences)
                 cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
@@ -1086,6 +1260,8 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                     transfer_vertices = set(vertex_indices)
                     vertex_count = cmds.polyEvaluate(target, vertex=True)
                     _restore_weights(target, backup, [v for v in range(vertex_count) if v not in transfer_vertices])
+
+                _snapshot_weights(target, target_skincluster)
 
             except Exception:
                 # このターゲットを転送前の状態に戻す
@@ -1115,10 +1291,63 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-class KeepBackgroundDelegate(QStyledItemDelegate):
-    """KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる.
+class WeightMonitor(object):
+    """1 つの skinCluster のウェイトの変更を監視する."""
 
+    def __init__(self, on_changed):
+        """コンストラクタ.
+
+        Args:
+            on_changed (function): ウェイトが変更されるたびに引数なしで呼ぶ関数。1 回の操作で頂点の数だけ呼ばれることがある
+        """
+        self.on_changed = on_changed
+        self.callback_id = None
+        self.node_handle = None
+        self.weight_attributes = ()
+
+    def start(self, skincluster):
+        """監視を始める. 別の skinCluster を監視していれば付け替える.
+
+        Args:
+            skincluster (str): 監視する skinCluster
+        """
+        node = om.MGlobal.getSelectionListByName(skincluster).getDependNode(0)
+
+        if self.callback_id is not None and self.node_handle.isValid() and self.node_handle.object() == node:
+
+            return
+
+        self.stop()
+
+        fn_node = om.MFnDependencyNode(node)
+        self.weight_attributes = (fn_node.attribute("weightList"), fn_node.attribute("weights"))
+        self.node_handle = om.MObjectHandle(node)
+        self.callback_id = om.MNodeMessage.addNodeDirtyPlugCallback(node, self.on_plug_dirty)
+
+    def stop(self):
+        """監視をやめる."""
+        if self.callback_id is not None:
+            om.MMessage.removeCallback(self.callback_id)
+            self.callback_id = None
+
+    def on_plug_dirty(self, node, plug, client_data):
+        """skinCluster のプラグが変更されたときのコールバック. ジョイントの移動などウェイト以外の変更は無視する.
+
+        Args:
+            node (om.MObject): skinCluster
+            plug (om.MPlug): 変更されたプラグ
+            client_data (object): 使わない
+        """
+        if plug.attribute() in self.weight_attributes:
+            self.on_changed()
+
+
+class WeightTableDelegate(QStyledItemDelegate):
+    """スプレッドシートのセルを描画する.
+
+    KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる。
     選択していることは選択色の枠で示す。
+    UNIFORM_ROLE があるセルは、True なら ◯、False なら ... を右上に描く。
     """
 
     def paint(self, painter, option, index):
@@ -1129,18 +1358,54 @@ class KeepBackgroundDelegate(QStyledItemDelegate):
             option (QStyleOptionViewItem): 描画のオプション
             index (QModelIndex): 描画するセルのインデックス
         """
-        if not (index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected):
+        if index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected:
+            unselected_option = QStyleOptionViewItem(option)
+            unselected_option.state &= ~QStyle.State_Selected
+            super().paint(painter, unselected_option, index)
+
+            painter.save()
+            painter.setPen(QPen(option.palette.highlight().color(), 2))
+            painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+            painter.restore()
+
+        else:
             super().paint(painter, option, index)
 
-            return
+        is_uniform = index.data(UNIFORM_ROLE)
 
-        unselected_option = QStyleOptionViewItem(option)
-        unselected_option.state &= ~QStyle.State_Selected
-        super().paint(painter, unselected_option, index)
+        if is_uniform is not None:
+            self.paint_uniform_mark(painter, option, is_uniform)
+
+    def paint_uniform_mark(self, painter, option, is_uniform):
+        """セルの右上に、全頂点のウェイトが一致していれば ◯、平均値なら ... を描く.
+
+        Args:
+            painter (QPainter): 描画に使うペインター
+            option (QStyleOptionViewItem): 描画のオプション
+            is_uniform (bool): 全頂点のウェイトが一致していれば True
+        """
+        # UI スケールに追従するよう、セルの高さを基準にする
+        size = option.rect.height() * 0.3
+        margin = option.rect.height() * 0.12
+        mark_rect = QRectF(option.rect.right() - margin - size, option.rect.top() + margin, size, size)
+        color = option.palette.highlightedText().color() if option.state & QStyle.State_Selected else option.palette.text().color()
 
         painter.save()
-        painter.setPen(QPen(option.palette.highlight().color(), 2))
-        painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        if is_uniform:
+            painter.setPen(QPen(color, size * 0.15))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(mark_rect)
+
+        else:
+            dot_size = size * 0.28
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(color)
+
+            for i in range(3):
+                painter.drawEllipse(QRectF(mark_rect.left() + (size - dot_size) / 2 * i, mark_rect.center().y() - dot_size / 2, dot_size, dot_size))
+
         painter.restore()
 
 
@@ -1316,6 +1581,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
+    missing_joint_color = "#7a2020"
+    zero_weight_text_color = "#3c8fb0"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -1349,6 +1616,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 表に並べているインフルエンスのうち、表示しているオブジェクトにバインドされていないもの
         self.unbound_influences = set()
 
+        # 表示しているオブジェクトの全インフルエンスの平均ウェイト。表示しているオブジェクトが無ければ空
+        self.average_weight_by_name = {}
+
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
 
@@ -1357,6 +1627,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 列幅をプログラムから変えている間は、列幅の変更による 2 列目の調整をしない
         self.is_adjusting_columns = False
+
+        # ウェイトが変更されてから表を更新するまで True
+        self.is_weight_update_pending = False
+
+        # ウィンドウが破棄されるときには self のメソッドを呼べないので、監視の解除は self を介さずに行う
+        weight_monitor = WeightMonitor(self.on_weights_changed)
+        self.weight_monitor = weight_monitor
+        self.destroyed.connect(lambda *args: weight_monitor.stop())
 
     def create(self):
         """ウィンドウの作成と表示."""
@@ -1375,9 +1653,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.show()
 
-        half_width = self.table.viewport().width() // 2
-        self.table.setColumnWidth(0, half_width)
-        self.table.setColumnWidth(1, self.table.viewport().width() - half_width)
+        self.restore_column_widths()
 
         # ウィンドウを親にしてウィンドウと一緒に破棄されるようにする
         cmds.scriptJob(event=["SelectionChanged", self.update_table], parent=window_name)
@@ -1430,6 +1706,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         if self.table_object is None or not cmds.objExists(self.table_object):
             self.table_object = None
+            self.average_weight_by_name = {}
 
             # 表示するオブジェクトが無くても、選択しているインフルエンスと選択しているジョイントはウェイトを空欄にして表示する
             influences = selected_influences | set(selected_joints)
@@ -1441,11 +1718,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             self.set_table_rows("", [(influence, "") for influence in influences])
             self.restore_table_selection()
+            self.update_relative_tables()
+            self.update_normalize_joint_color()
+            self.update_weight_monitor()
 
             return
 
+        self.update_table_rows()
+        self.update_weight_monitor()
+
+    def update_table_rows(self):
+        """表示しているオブジェクトの現在のウェイトでスプレッドシートの行を作り直す. シーンは変更しない."""
+        self.is_weight_update_pending = False
+        selected_influences = set(influence for influence, _ in self.selected_cells)
         obj = self.table_object
-        weight_by_name = dict(get_average_weights(obj, self.table_vertex_indices))
+        average_weights = get_average_weights(obj, self.table_vertex_indices)
+        weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+        self.average_weight_by_name = dict(weight_by_name)
+        uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
         bound_influences = set(weight_by_name)
         weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
 
@@ -1510,8 +1800,53 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
         digits = self.get_display_digits()
         rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
-        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences)
+        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
+        self.update_relative_tables()
+        self.update_normalize_joint_color()
+
+    def update_weight_monitor(self):
+        """リアルタイム更新が有効なら表示しているオブジェクトの skinCluster を監視し、そうでなければ監視をやめる."""
+        skincluster = None
+
+        # ウィンドウは閉じても隠れるだけで、選択の変更による表の更新は続く
+        if self.cb_realtime_update.isChecked() and self.isVisible() and self.table_object is not None:
+            skincluster = _get_skincluster(self.table_object)
+
+        if skincluster:
+            self.weight_monitor.start(skincluster)
+        else:
+            self.weight_monitor.stop()
+
+    def on_weights_changed(self):
+        """監視している skinCluster のウェイトが変更されたら、操作が終わってから 1 回だけ表を更新する."""
+        if self.is_weight_update_pending:
+
+            return
+
+        self.is_weight_update_pending = True
+        QTimer.singleShot(0, self.update_table_after_weight_change)
+
+    def update_table_after_weight_change(self):
+        """ウェイトの変更を表に反映する. マウスのボタンを押している間とセルの入力中は待つ."""
+        # 待っている間に別の操作で表が更新されたか、監視をやめた
+        if not self.is_weight_update_pending or self.weight_monitor.callback_id is None:
+            self.is_weight_update_pending = False
+
+            return
+
+        # ペイントのストローク中に更新を繰り返したり、入力中のセルを消したりしないようにする
+        if QApplication.mouseButtons() != Qt.NoButton or self.table.state() == QAbstractItemView.EditingState:
+            QTimer.singleShot(50, self.update_table_after_weight_change)
+
+            return
+
+        if self.table_object is None or not cmds.objExists(self.table_object):
+            self.is_weight_update_pending = False
+
+            return
+
+        self.update_table_rows()
 
     def restore_table_selection(self):
         """ツール内で保持している選択を、スプレッドシートのセルにインフルエンス名で選択し直す."""
@@ -1617,6 +1952,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         pattern_grid.addWidget(self.le_exclude_pattern, 1, 1)
         pattern_grid.addWidget(QLabel("追加パターン"), 2, 0)
         pattern_grid.addWidget(self.le_add_pattern, 2, 1)
+
+        self.parent_table = self.create_relative_table()
+        self.child_table = self.create_relative_table()
+        pattern_grid.addWidget(QLabel("親"), 3, 0)
+        pattern_grid.addWidget(self.parent_table, 3, 1)
+        pattern_grid.addWidget(QLabel("子"), 4, 0)
+        pattern_grid.addWidget(self.child_table, 4, 1)
         column.addLayout(pattern_grid)
 
         self.le_include_pattern.textChanged.connect(self.update_table)
@@ -1629,13 +1971,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 2 列目の右端をドラッグすると合計の幅が変わるので、幅は 1 列目に合わせて変えるだけにする
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self.table.installEventFilter(self)
+        self.table.viewport().installEventFilter(self)
         self.table.horizontalHeader().sectionResized.connect(self.on_column_resized)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
         self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
-        self.table.setItemDelegate(KeepBackgroundDelegate(self.table))
+        self.table.setItemDelegate(WeightTableDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
@@ -1712,30 +2054,44 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.rb_normalize_all = QRadioButton("全部")
         self.rb_normalize_parent = QRadioButton("親のみ")
-        self.rb_normalize_none = QRadioButton("正規化しない")
+        self.rb_normalize_child = QRadioButton("子のみ")
+        self.rb_normalize_specified = QRadioButton("指定")
+        self.rb_normalize_none = QRadioButton("なし")
+        self.le_normalize_joint = QLineEdit()
+        self.le_normalize_joint.textChanged.connect(self.update_normalize_joint_color)
+        self.le_normalize_joint.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.le_normalize_joint.customContextMenuRequested.connect(self.on_normalize_joint_context_menu)
         self.rb_normalize_all.setChecked(True)
 
         normalize_group = QButtonGroup(self)
         normalize_row = QHBoxLayout()
         normalize_row.setSpacing(spacing)
 
-        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_none):
+        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_specified, self.rb_normalize_none):
             normalize_group.addButton(radio_button)
             normalize_row.addWidget(radio_button)
 
+        normalize_row.insertWidget(normalize_row.indexOf(self.rb_normalize_none), self.le_normalize_joint, 1)
         column.addLayout(normalize_row)
 
         self.rb_normalize_all.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_parent.clicked.connect(self.on_normalize_mode_changed)
+        self.rb_normalize_child.clicked.connect(self.on_normalize_mode_changed)
+        self.rb_normalize_specified.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_none.clicked.connect(self.on_normalize_mode_changed)
 
         column.addWidget(self.create_separator())
+
+        self.cb_realtime_update = QCheckBox("リアルタイム更新")
+        self.cb_realtime_update.setChecked(True)
+        self.cb_realtime_update.toggled.connect(self.update_table)
 
         self.reset_button = QPushButton("UIをリセット")
         self.reset_button.clicked.connect(self.on_reset_ui)
 
         reset_row = QHBoxLayout()
         reset_row.addLayout(display_digits_row)
+        reset_row.addWidget(self.cb_realtime_update)
         reset_row.addStretch()
         reset_row.addWidget(self.reset_button)
         column.addLayout(reset_row)
@@ -1747,7 +2103,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """設定を保存するチェックボックスを取得する.
 
         Returns:
-            dict[str, QCheckBox]: 設定ファイルのキーとチェックボックス。初期値はすべてチェックなし
+            dict[str, QCheckBox]: 設定ファイルのキーとチェックボックス。初期値はリアルタイム更新だけチェックあり
         """
         return {
             "hide_zero": self.cb_hide_zero,
@@ -1758,6 +2114,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             "deform_influence": self.cb_deform_influence,
             "deform_influence_parent": self.cb_deform_influence_parent,
             "round_after_edit": self.cb_round_after_edit,
+            "realtime_update": self.cb_realtime_update,
             }
 
     def get_saved_radio_groups(self):
@@ -1769,7 +2126,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         return {
             "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name, "full_path": self.rb_sort_by_full_path},
             "edit_mode": {EDIT_SET: self.rb_edit_set, EDIT_ADD: self.rb_edit_add, EDIT_ADD_PERCENT: self.rb_edit_add_percent},
-            "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_NONE: self.rb_normalize_none},
+            "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_CHILD: self.rb_normalize_child, NORMALIZE_SPECIFIED: self.rb_normalize_specified, NORMALIZE_NONE: self.rb_normalize_none},
             }
 
     def get_default_settings(self):
@@ -1779,8 +2136,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             dict: 設定ファイルと同じ形式の初期値
         """
         settings = {key: False for key in self.get_saved_checkboxes()}
+        settings["realtime_update"] = True
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
+        settings["normalize_joint"] = ""
 
         return settings
 
@@ -1803,6 +2162,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "display_digits" in settings:
                 self.le_display_digits.setText(str(settings["display_digits"]))
+
+            if "normalize_joint" in settings:
+                self.le_normalize_joint.setText(str(settings["normalize_joint"]))
 
         finally:
             self.is_applying_settings = False
@@ -1840,6 +2202,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             settings[key] = next(value for value, button in buttons.items() if button.isChecked())
 
         settings["display_digits"] = self.le_display_digits.text()
+        settings["normalize_joint"] = self.le_normalize_joint.text()
 
         try:
             os.makedirs(os.path.dirname(settings_path), exist_ok=True)
@@ -1860,9 +2223,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 button.toggled.connect(self.save_settings)
 
         self.le_display_digits.textChanged.connect(self.save_settings)
+        self.le_normalize_joint.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
-        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックも戻す.
+        """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックと、スプレッドシートの列幅も戻す.
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -1876,6 +2240,180 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 初期値の正規化対象は全部なので、正規化しないで None にした skinCluster を戻す
         self.restore_normalization()
+        self.update_table()
+
+        self.settings.remove("weight_column_width")
+        self.restore_column_widths()
+
+    def create_relative_table(self):
+        """選択しているインフルエンスの親・子を横に並べる 1 行だけの表を作成する. 編集もセルの選択もできない.
+
+        Returns:
+            QTableWidget: ヘッダーの無い 1 行の表
+        """
+        table = QTableWidget(1, 0)
+        table.horizontalHeader().hide()
+        table.horizontalHeader().setStretchLastSection(True)
+        table.verticalHeader().hide()
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.setItemDelegate(WeightTableDelegate(table))
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        table.customContextMenuRequested.connect(lambda pos: self.on_relative_table_context_menu(table, pos))
+
+        # 横スクロールバーの有無で高さが変わると下の表の位置が動くので、スクロールバーの分も確保しておく
+        row_height = self.le_add_pattern.sizeHint().height()
+        table.verticalHeader().setMinimumSectionSize(row_height)
+        table.setRowHeight(0, row_height)
+        table.setFixedHeight(row_height + table.horizontalScrollBar().sizeHint().height() + table.frameWidth() * 2)
+
+        return table
+
+    def update_relative_tables(self):
+        """スプレッドシートで選択しているインフルエンスの親と子のジョイントを表示する.
+
+        複数選択していれば、それぞれの親と子を重複を除いて並べる。
+        親と子は正規化対象の親のみ・子のみと同じく、間にジョイント以外のノードがあっても辿る。
+        """
+        parents = []
+        children = []
+
+        for influence in self.get_selected_influences():
+            for path in cmds.ls(influence, long=True):
+                parents.extend(_get_ancestor_joints(path)[:1])
+                children.extend(_get_child_joints(path))
+
+        self.set_relative_table_joints(self.parent_table, list(dict.fromkeys(parents)))
+        self.set_relative_table_joints(self.child_table, list(dict.fromkeys(children)))
+
+    def set_relative_table_joints(self, table, paths):
+        """親・子の表にジョイントを並べる.
+
+        表示しているオブジェクトにバインドされていないジョイントのセルは暗いピンクにする。
+        バインド済みで平均ウェイトが 0 なら文字を暗い水色にする。
+
+        Args:
+            table (QTableWidget): 親・子の表
+            paths (list[str]): 並べるジョイントのフルパス
+        """
+        table.clearContents()
+        table.setColumnCount(len(paths))
+
+        metrics = table.fontMetrics()
+        padding = metrics.horizontalAdvance("00")
+
+        for column_index, path in enumerate(paths):
+            # スプレッドシートのインフルエンス名 (partialPathName) と揃えるため、cmds.ls で一意な最短名にする
+            name = cmds.ls(path)[0]
+            item = QTableWidgetItem(name)
+            item.setData(JOINT_PATH_ROLE, path)
+
+            if self.table_object is not None:
+                if name not in self.average_weight_by_name:
+                    item.setBackground(QColor(self.unbound_row_color))
+                elif self.average_weight_by_name[name] == 0.0:
+                    item.setForeground(QColor(self.zero_weight_text_color))
+
+            table.setItem(0, column_index, item)
+            table.setColumnWidth(column_index, metrics.horizontalAdvance(name) + padding)
+
+    def on_relative_table_context_menu(self, table, pos):
+        """親・子の表のセルのコンテキストメニューを表示する.
+
+        バインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        バインド済みなら、スプレッドシートとシーンで選択する項目を表示し、ウェイトが 0 なら微細なウェイト値を付与する項目も加える。
+
+        Args:
+            table (QTableWidget): 右クリックした表
+            pos (QPoint): 右クリックした位置。表のビューポート座標
+        """
+        item = table.itemAt(pos)
+
+        if item is None or self.table_object is None:
+
+            return
+
+        name = item.text()
+        path = item.data(JOINT_PATH_ROLE)
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        if name not in self.average_weight_by_name:
+            add_influence_action = menu.addAction("インフルエンスを追加")
+            add_influence_action.triggered.connect(lambda *args: self.add_relative_influence(path))
+
+        else:
+            select_influence_action = menu.addAction("インフルエンスを選択")
+            select_influence_action.triggered.connect(lambda *args: self.select_table_influence(name))
+            select_joint_action = menu.addAction("シーンで選択")
+            select_joint_action.triggered.connect(lambda *args: self.select_scene_joint(path))
+
+            if self.average_weight_by_name[name] == 0.0:
+                tiny_weight_action = menu.addAction("微細なウェイト値を付与")
+                tiny_weight_action.triggered.connect(lambda *args: self.set_tiny_weight(name))
+
+        menu.popup(table.viewport().mapToGlobal(pos))
+
+    def select_table_influence(self, influence):
+        """スプレッドシートでインフルエンスだけを選択する. 表示していなければ、選択したインフルエンスとして表に加わる.
+
+        Args:
+            influence (str): 選択するインフルエンス名
+        """
+        self.selected_cells = {(influence, 0)}
+        self.update_table()
+
+    def select_scene_joint(self, joint):
+        """シーンでジョイントを置き換え選択する.
+
+        Args:
+            joint (str): 選択するジョイントのフルパス
+        """
+        if cmds.objExists(joint):
+            cmds.select(joint, replace=True)
+
+    @deco.undo_chunk
+    def set_tiny_weight(self, influence):
+        """表示しているオブジェクトの表の対象頂点で、インフルエンスに TINY_WEIGHT のウェイトを設定する.
+
+        対象頂点は表の平均と同じで、頂点を選択していなければ全頂点。
+        ウェイトを持たせることが目的なので、正規化対象の UI によらず他のインフルエンスから比率で引く。丸めもしない。
+
+        Args:
+            influence (str): ウェイトを設定するインフルエンス名
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        if is_influence_locked(influence):
+            cmds.warning("%s がロックされているため編集しません" % influence)
+
+            return
+
+        vertex_indices = self.table_vertex_indices
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(self.table_object, vertex=True)))
+
+        edit_weights(self.table_object, vertex_indices, [influence], EDIT_SET, TINY_WEIGHT, NORMALIZE_ALL, False)
+        self.update_table()
+
+    @deco.undo_chunk
+    def add_relative_influence(self, joint):
+        """親・子の表のジョイントを、表示しているオブジェクトにウェイト 0 で追加する. 既存のウェイトは変更しない.
+
+        Args:
+            joint (str): 追加するジョイントのフルパス
+        """
+        if self.table_object is None or not cmds.objExists(joint) or not is_skinned_mesh(self.table_object):
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), [joint])
         self.update_table()
 
     def create_separator(self):
@@ -1910,17 +2448,101 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """ラジオボタンで選んでいる正規化対象を取得する.
 
         Returns:
-            str: NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_NONE
+            str: NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         """
         if self.rb_normalize_parent.isChecked():
 
             return NORMALIZE_PARENT
+
+        if self.rb_normalize_child.isChecked():
+
+            return NORMALIZE_CHILD
+
+        if self.rb_normalize_specified.isChecked():
+
+            return NORMALIZE_SPECIFIED
 
         if self.rb_normalize_none.isChecked():
 
             return NORMALIZE_NONE
 
         return NORMALIZE_ALL
+
+    def get_unbound_normalize_joint(self):
+        """正規化対象の指定に入力しているジョイントが、表示しているオブジェクトにバインドされていなければ取得する.
+
+        Returns:
+            str: ジョイントのフルパス。バインド済みか、ジョイントを 1 つに特定できないか、表示しているオブジェクトが無ければ None
+        """
+        name = self.le_normalize_joint.text().strip()
+
+        if not name or self.table_object is None or not cmds.objExists(self.table_object) or not is_skinned_mesh(self.table_object):
+
+            return None
+
+        joints = _find_joints(name)
+
+        if len(joints) != 1:
+
+            return None
+
+        bound_paths = cmds.ls(cmds.skinCluster(_get_skincluster(self.table_object), q=True, influence=True), long=True)
+
+        return None if joints[0] in bound_paths else joints[0]
+
+    def update_normalize_joint_color(self, *args):
+        """正規化対象の指定に入力しているジョイントが存在しなければエディットボックスを暗い赤、バインドされていなければ暗いピンクにする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        name = self.le_normalize_joint.text().strip()
+
+        if name and not _find_joints(name):
+            color = self.missing_joint_color
+        elif self.get_unbound_normalize_joint():
+            color = self.unbound_row_color
+        else:
+            color = None
+
+        style = "background-color: %s;" % color if color else ""
+
+        if self.le_normalize_joint.styleSheet() != style:
+            self.le_normalize_joint.setStyleSheet(style)
+
+    def on_normalize_joint_context_menu(self, pos):
+        """正規化対象の指定のエディットボックスのコンテキストメニューを表示する.
+
+        入力しているジョイントがバインドされていなければ、インフルエンスを追加する項目だけを表示する。それ以外ではメニューを出さない。
+
+        Args:
+            pos (QPoint): 右クリックした位置。エディットボックスの座標
+        """
+        if not self.get_unbound_normalize_joint():
+
+            return
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        add_influence_action = menu.addAction("インフルエンスを追加")
+        add_influence_action.triggered.connect(self.on_add_normalize_joint)
+        menu.popup(self.le_normalize_joint.mapToGlobal(pos))
+
+    @deco.undo_chunk
+    def on_add_normalize_joint(self, *args):
+        """正規化対象の指定に入力しているジョイントを、表示しているオブジェクトにウェイト 0 で追加する. 既存のウェイトは変更しない.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        joint = self.get_unbound_normalize_joint()
+
+        if joint is None:
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), [joint])
+        self.update_table()
 
     def on_normalize_mode_changed(self, *args):
         """正規化対象の切り替え.
@@ -1990,6 +2612,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """スプレッドシートのウェイトのセルを書き換えたら、その値で Set する.
 
         書き換えたセルの行が表の選択に含まれていれば、選択しているすべてのインフルエンスにその値を Set する。
+        1 より大きい値は百分率として扱う (56 なら 0.56)。
         正規化対象と編集後の Round は UI に従う。
 
         Args:
@@ -2007,6 +2630,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         except ValueError:
             value = None
 
+        if value is not None and value > 1:
+            value /= 100
+
         selected_influences = self.get_selected_influences()
         influences = selected_influences if influence in selected_influences else [influence]
 
@@ -2020,7 +2646,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def apply_edit(self, mode, value, influences):
         """選択頂点で指定したインフルエンスのウェイトを編集し、表を更新する.
 
-        頂点を選択していない場合は何もしない。
+        オブジェクトだけを選択している場合は全頂点を編集する。
         表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
 
         Args:
@@ -2030,7 +2656,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+            self.update_table()
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
             self.update_table()
 
             return
@@ -2044,10 +2678,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_mode = self.get_normalize_mode()
         self.disable_normalization_if_needed(obj)
 
-        limited = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked())
+        normalize_joint = self.le_normalize_joint.text().strip()
+        limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint)
 
         if limited:
-            cmds.warning("親のウェイトが0のためこれ以上増やせません。")
+            partner_label = {NORMALIZE_PARENT: "親", NORMALIZE_CHILD: "子", NORMALIZE_SPECIFIED: normalize_joint}[normalize_mode]
+            cmds.warning("%sのウェイトが0のためこれ以上増やせません。" % partner_label)
+
+        if undistributed:
+            cmds.warning("子のウェイトがすべて0の頂点は、配分先が決まらないため減らせません。")
 
         self.update_table()
 
@@ -2079,12 +2718,21 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_prune(self, *args):
         """選択頂点で PRUNE_THRESHOLD 未満のウェイトを 0 にする. 正規化しない以外なら正規化する.
 
+        オブジェクトだけを選択している場合は全頂点を対象にする。
+
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
 
             return
 
@@ -2096,12 +2744,21 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_normalize(self, *args):
         """選択頂点のウェイトを正規化する.
 
+        オブジェクトだけを選択している場合は全頂点を対象にする。
+
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
 
             return
 
@@ -2118,7 +2775,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         return int(text) if text else self.default_display_digits
 
-    def set_table_rows(self, object_name, rows, unbound_influences=()):
+    def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
 
         1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
@@ -2127,12 +2784,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         2 列目のウェイトも空欄なら編集できないようにする。
         ロックされているインフルエンスの行はグレーにする。
         表示しているオブジェクトにバインドされていないインフルエンスの行は暗いピンクにする。ロックより優先する。
+        2 列目のウェイトには、全頂点のウェイトが一致しているか平均値かを示すマークを付ける。
         セルの選択は解除する。
 
         Args:
             object_name (str): 左上に表示するオブジェクト名
             rows (list[tuple[str, str]]): (インフルエンス名, 平均ウェイト) のリスト
             unbound_influences (set[str], optional): 表示しているオブジェクトにバインドされていないインフルエンス名. Defaults to ().
+            uniform_by_name (dict[str, bool], optional): インフルエンス名をキー、全頂点のウェイトが一致しているかを値とする辞書。含まれないインフルエンスにはマークを付けない. Defaults to None.
         """
         self.unbound_influences = set(unbound_influences)
 
@@ -2161,6 +2820,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         for row_index, (influence, weight) in enumerate(rows, start=1):
             self.table.item(row_index, 0).setText(influence)
             weight_item = QTableWidgetItem(weight)
+
+            if uniform_by_name and influence in uniform_by_name:
+                weight_item.setData(UNIFORM_ROLE, uniform_by_name[influence])
 
             # 空欄のウェイトはバインドされていないか表示するオブジェクトが無いので、編集する値が無い
             if not weight:
@@ -2211,6 +2873,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         deselected_influences = set(influence for influence, _ in self.selected_cells) - set(influence for influence, _ in selected_cells)
         self.selected_cells = selected_cells
+        self.update_relative_tables()
 
         if deselected_influences:
             QTimer.singleShot(0, self.update_table_after_mouse_release)
@@ -2267,7 +2930,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         replace_action = menu.addAction("インフルエンスの置換")
         replace_action.triggered.connect(self.on_replace_influences)
+
+        # 指定できるのは 1 つなので、選択ではなく右クリックした行のジョイントを対象にする
+        if clicked_influence_item and _find_joints(clicked_influence_item.text()):
+            clicked_influence = clicked_influence_item.text()
+            specify_action = menu.addAction("正規化対象に指定")
+            specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(clicked_influence))
+
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def specify_normalize_joint(self, joint):
+        """正規化対象を指定に切り替え、ジョイントをエディットボックスに入れる.
+
+        Args:
+            joint (str): 正規化対象に指定するジョイント名
+        """
+        self.le_normalize_joint.setText(joint)
+        self.rb_normalize_specified.setChecked(True)
+        self.on_normalize_mode_changed()
 
     def on_replace_influences(self, *args):
         """表示しているオブジェクトで、スプレッドシートで選択しているインフルエンスを置換前に入れたインフルエンスの置換ダイアログを開く.
@@ -2460,6 +3140,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.update_table()
 
+    def closeEvent(self, event):
+        """ウィンドウを閉じたらウェイトの監視をやめる.
+
+        Args:
+            event (QCloseEvent): クローズイベント
+        """
+        self.weight_monitor.stop()
+        super(NN_ToolWindow, self).closeEvent(event)
+
     def moveEvent(self, event):
         """ウィンドウ位置の保存.
 
@@ -2479,7 +3168,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
 
     def eventFilter(self, watched, event):
-        """スプレッドシートの幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+        """スプレッドシートの表示領域の幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+
+        表示領域の幅は、ウィンドウの幅のほかに、行数の桁が変わって行番号の幅が変わったときにも変わる。
+        1 列目が最小幅になったら 2 列目を縮める。
 
         Args:
             watched (QObject): イベントの送り先
@@ -2488,18 +3180,37 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         Returns:
             bool: イベントを処理済みにするなら True
         """
-        if watched is self.table and event.type() == QEvent.Resize and event.oldSize().width() >= 0:
-            delta = event.size().width() - event.oldSize().width()
-
-            # この時点ではビューポートの幅が古いので、on_column_resized で 2 列目を合わせない
-            self.is_adjusting_columns = True
-            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), self.table.columnWidth(0) + delta))
-            self.is_adjusting_columns = False
+        if event.type() == QEvent.Resize and watched is self.table.viewport():
+            self.set_weight_column_width(self.table.columnWidth(1), event.size().width())
 
         return super(NN_ToolWindow, self).eventFilter(watched, event)
 
+    def restore_column_widths(self):
+        """保存した列幅にする. 保存していなければ 2 列を均等にする.
+
+        ウィンドウの幅を変えても保たれる 2 列目の幅を保存しているので、1 列目は残りの幅にする。
+        """
+        viewport_width = self.table.viewport().width()
+        saved_width = self.settings.value("weight_column_width")
+        self.set_weight_column_width(viewport_width - viewport_width // 2 if saved_width is None else int(saved_width), viewport_width)
+
+    def set_weight_column_width(self, weight_column_width, viewport_width):
+        """2 列目の幅を設定し、1 列目を残りの幅にする. どちらの列も最小幅より狭くしない. 列幅は保存しない.
+
+        Args:
+            weight_column_width (int): 2 列目の幅
+            viewport_width (int): スプレッドシートの表示領域の幅
+        """
+        minimum_width = self.table.horizontalHeader().minimumSectionSize()
+        weight_column_width = max(minimum_width, min(weight_column_width, viewport_width - minimum_width))
+
+        self.is_adjusting_columns = True
+        self.table.setColumnWidth(0, max(minimum_width, viewport_width - weight_column_width))
+        self.table.setColumnWidth(1, weight_column_width)
+        self.is_adjusting_columns = False
+
     def on_column_resized(self, index, old_size, new_size):
-        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減する.
+        """1 列目の幅を変えたら、2 列の合計がスプレッドシートの幅のままになるよう 2 列目の幅を増減し、列幅を保存する.
 
         2 列目が最小幅になるところまでしか 1 列目を広げない。
 
@@ -2519,6 +3230,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.setColumnWidth(0, min(new_size, viewport_width - minimum_width))
         self.table.setColumnWidth(1, viewport_width - self.table.columnWidth(0))
         self.is_adjusting_columns = False
+
+        self.settings.setValue("weight_column_width", self.table.columnWidth(1))
 
     def on_copy(self, *args):
         """選択オブジェクトをウェイトの転送元として保存する."""
