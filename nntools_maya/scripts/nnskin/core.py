@@ -10,6 +10,7 @@ import maya.api.OpenMayaAnim as oma
 import nnutil.core as nu
 import nnutil.ui as ui
 import nnutil.decorator as deco
+import plugin_util.snapshotState as ss
 
 import nnskin.smooth_weights
 
@@ -431,6 +432,50 @@ def copy_from_proxy_vts():
 weightclipboard = None
 
 
+def _get_vertex_ids_by_object(targets):
+    """
+    コンポーネントやオブジェクトを頂点に変換し、所属するメッシュごとにまとめる
+
+    Args:
+        targets (list[str]): コンポーネントもしくはオブジェクトのリスト
+
+    Returns:
+        dict[str, list[int]]: メッシュのシェイプのフルパスをキー、昇順の頂点 ID のリストを値とする辞書
+    """
+    slist = om.MSelectionList()
+
+    for vertices in cmds.polyListComponentConversion(targets, toVertex=True) or []:
+        slist.add(vertices)
+
+    ids_by_object = {}
+
+    for i in range(slist.length()):
+        dp_obj, comp = slist.getComponent(i)
+        ids_by_object.setdefault(dp_obj.fullPathName(), set()).update(om.MFnSingleIndexedComponent(comp).getElements())
+
+    return {obj: sorted(ids) for obj, ids in ids_by_object.items()}
+
+
+def _get_skin_objects(obj, vertex_ids):
+    """
+    ウェイトの取得と設定に使う API オブジェクトを取得する
+
+    Args:
+        obj (str): メッシュのシェイプのフルパス
+        vertex_ids (list[int]): 対象の頂点 ID
+
+    Returns:
+        tuple[om.MDagPath, oma.MFnSkinCluster, om.MObject]: (シェイプの DAG パス, skinCluster の関数セット, 頂点のコンポーネント)
+    """
+    dp_obj = om.MGlobal.getSelectionListByName(obj).getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(om.MGlobal.getSelectionListByName(get_skincluster(obj)).getDependNode(0))
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_ids)
+
+    return dp_obj, fn_skin, vtx_comp
+
+
 def copy_weight(selections=None):
     """
     選択頂点からウェイトをコピーする
@@ -439,23 +484,89 @@ def copy_weight(selections=None):
     global weightclipboard
 
     if not selections:
-        selections = cmds.ls(selection=True, flatten=True)
+        selections = cmds.ls(selection=True)
 
-    vts = conv_to_vtx(selections)
-    # 1頂点1辞書でウェイト取得してリストにする
-    vts_weight = [get_vtx_weight(vtx) for vtx in vts]
+    if not selections:
+        return
+
+    ids_by_object = _get_vertex_ids_by_object(selections)
 
     # 平均化
     avg_vtc_weight = {}
-    vts_count = len(vts)
+    vts_count = sum(len(vertex_ids) for vertex_ids in ids_by_object.values())
 
-    for vtx_weight in vts_weight:
-        for influence, weight in vtx_weight.items():
-            if influence not in avg_vtc_weight:
-                avg_vtc_weight[influence] = 0
-            avg_vtc_weight[influence] += weight / vts_count
+    for obj, vertex_ids in ids_by_object.items():
+        dp_obj, fn_skin, vtx_comp = _get_skin_objects(obj, vertex_ids)
+        influences = cmds.skinCluster(fn_skin.name(), q=True, influence=True)
+
+        # ウェイトは頂点ごとに全インフルエンスの分がまとまって並んでいる
+        weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+        weights = list(weights)
+
+        for i, influence in enumerate(influences):
+            avg_vtc_weight[influence] = avg_vtc_weight.get(influence, 0) + sum(weights[i::influence_count]) / vts_count
 
     weightclipboard = avg_vtc_weight
+
+
+def _paste_weight_to_vertices(obj, dp_obj, fn_skin, vtx_comp, influences, new_weights):
+    """
+    1 つのメッシュの頂点すべてに同じウェイトを設定する. snapshotState で Undo できるようにする
+
+    skinPercent の transformValue と同じ結果にする。new_weights のインフルエンスはロックされていても設定する。
+    new_weights に無いインフルエンスは、skinCluster の正規化が Interactive なら 0 にし、それ以外なら変えない。
+    Interactive でもロックされていれば変えず、残りに収まるよう new_weights を縮める。
+
+    Args:
+        obj (str): メッシュのシェイプのフルパス
+        dp_obj (om.MDagPath): シェイプの DAG パス
+        fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
+        vtx_comp (om.MObject): 設定する頂点のコンポーネント
+        influences (list[str]): skinCluster の全インフルエンス名
+        new_weights (dict[str, float]): インフルエンス名をキー、合計が 1 のウェイトを値とする辞書
+    """
+    normalize_attr = fn_skin.name() + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+    is_interactive = normalize_mode == 1
+
+    paste_columns = [(c, new_weights[i]) for c, i in enumerate(influences) if i in new_weights]
+    other_columns = [c for c, i in enumerate(influences) if i not in new_weights]
+
+    if is_interactive:
+        keep_columns = [c for c in other_columns if cmds.getAttr(influences[c] + ".lockInfluenceWeights")]
+    else:
+        keep_columns = other_columns
+
+    weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+
+    for start in range(0, len(weights), influence_count):
+        row = [0.0] * influence_count
+
+        for c in keep_columns:
+            row[c] = weights[start + c]
+
+        scale = max(0.0, 1.0 - sum(row)) if is_interactive else 1.0
+
+        for c, weight in paste_columns:
+            row[c] = weight * scale
+
+        weights[start:start + influence_count] = om.MDoubleArray(row)
+
+    cmds.undoInfo(openChunk=True)
+
+    try:
+        # Interactive のままだと、設定時と Undo / Redo 時に Maya が正規化し直して警告を出す
+        if normalize_mode != 0:
+            cmds.setAttr(normalize_attr, 0)
+
+        with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
+            fn_skin.setWeights(dp_obj, vtx_comp, om.MIntArray(range(influence_count)), weights, normalize=False)
+
+        if normalize_mode != 0:
+            cmds.setAttr(normalize_attr, normalize_mode)
+
+    finally:
+        cmds.undoInfo(closeChunk=True)
 
 
 def paste_weight(selections=None):
@@ -475,22 +586,16 @@ def paste_weight_as_possible(selections=None):
 
     # 引数で操作対象が指定されていなければ現在の選択コンポーネントを使用する
     if not selections:
-        selections = cmds.ls(selection=True, flatten=True)
+        selections = cmds.ls(selection=True)
 
     # この時点で操作対象がなければ終了 (引数未指定かつコンポーネント未選択)
     if len(selections) == 0:
         return
 
-    vts = conv_to_vtx(selections)
-
-    # オブジェクトごとに skinCluster とインフルエンスが異なるので頂点をオブジェクト単位にまとめる
-    vts_by_object = {}
-    for vtx in vts:
-        vts_by_object.setdefault(nu.get_object(vtx), []).append(vtx)
-
-    for obj, obj_vts in vts_by_object.items():
-        sc = get_skincluster(obj)
-        influences = cmds.skinCluster(sc, q=True, influence=True)
+    # オブジェクトごとに skinCluster とインフルエンスが異なるのでオブジェクト単位で処理する
+    for obj, vertex_ids in _get_vertex_ids_by_object(selections).items():
+        dp_obj, fn_skin, vtx_comp = _get_skin_objects(obj, vertex_ids)
+        influences = cmds.skinCluster(fn_skin.name(), q=True, influence=True)
         weight_list = [(i, w) for i, w in weightclipboard.items() if i in influences]
         total = sum(w for _, w in weight_list)
 
@@ -500,10 +605,9 @@ def paste_weight_as_possible(selections=None):
 
         # ペースト先に無いインフルエンスの分はペーストするインフルエンスに比率で配分する
         # 合計が 1 になるのでペースト先にしか無いインフルエンスは 0 になる
-        weight_list = [(i, w / total) for i, w in weight_list]
+        new_weights = {i: w / total for i, w in weight_list}
 
-        for vtx in obj_vts:
-            cmds.skinPercent(sc, vtx, transformValue=weight_list)
+        _paste_weight_to_vertices(obj, dp_obj, fn_skin, vtx_comp, influences, new_weights)
 
 
 def paste_weight_force(selections=None):
@@ -519,16 +623,13 @@ def paste_weight_force(selections=None):
 
     # 引数で操作対象が指定されていなければ現在の選択コンポーネントを使用する
     if not selections:
-        selections = cmds.ls(selection=True, flatten=True)
+        selections = cmds.ls(selection=True)
 
     # この時点で操作対象がなければ終了 (引数未指定かつコンポーネント未選択)
     if len(selections) == 0:
         return
 
-    vts = conv_to_vtx(selections)
-    objects = {nu.get_object(vtx) for vtx in vts}
-
-    for obj in objects:
+    for obj in _get_vertex_ids_by_object(selections):
         sc = get_skincluster(obj)
         influences = cmds.skinCluster(sc, q=True, influence=True)
         missing = [i for i in weightclipboard if i not in influences]
