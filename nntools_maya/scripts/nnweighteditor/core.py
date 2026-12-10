@@ -14,13 +14,13 @@ import maya.OpenMayaUI as omui
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
     from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide6.QtGui import QIntValidator, QColor, QPen
+    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
+    from PySide6.QtGui import QIntValidator, QColor, QPen, QPainter
 else:
     from shiboken2 import wrapInstance
     from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent
-    from PySide2.QtGui import QIntValidator, QColor, QPen
+    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
+    from PySide2.QtGui import QIntValidator, QColor, QPen, QPainter
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -53,6 +53,12 @@ PRUNE_THRESHOLD = 0.000001
 
 # スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
 KEEP_BACKGROUND_ROLE = Qt.UserRole + 1
+
+# 全頂点のウェイトが一致していれば True、平均値なら False を入れるデータのロール。ウェイトが空欄のセルには入れない
+UNIFORM_ROLE = Qt.UserRole + 2
+
+# 頂点間のウェイトの差がこの値以下なら一致しているとみなす
+UNIFORM_TOLERANCE = 0.0000001
 
 
 def _get_skincluster(obj):
@@ -246,14 +252,15 @@ def _get_skin_function_set(obj):
 
 
 def get_average_weights(obj, vertex_indices=None):
-    """インフルエンスごとのウェイトの平均値を取得する
+    """インフルエンスごとのウェイトの平均値と、全頂点のウェイトが一致しているかを取得する
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int], optional): 平均を取る頂点のインデックス。省略時は全頂点. Defaults to None.
 
     Returns:
-        list[tuple[str, float]]: (インフルエンス名, 平均ウェイト) のリスト。メッシュでないか skinCluster が無ければ空
+        list[tuple[str, float, bool]]: (インフルエンス名, 平均ウェイト, 全頂点のウェイトの差が UNIFORM_TOLERANCE 以下なら True) のリスト。
+            メッシュでないか skinCluster が無ければ空
     """
     if not is_skinned_mesh(obj):
 
@@ -280,7 +287,13 @@ def get_average_weights(obj, vertex_indices=None):
     weights = list(weights)
     influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
 
-    return [(influences[i], sum(weights[i::influence_count]) / vertex_count) for i in range(influence_count)]
+    result = []
+
+    for i, influence in enumerate(influences):
+        column = weights[i::influence_count]
+        result.append((influence, sum(column) / vertex_count, max(column) - min(column) <= UNIFORM_TOLERANCE))
+
+    return result
 
 
 def get_influenced_vertices(obj, influences):
@@ -1142,10 +1155,12 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-class KeepBackgroundDelegate(QStyledItemDelegate):
-    """KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる.
+class WeightTableDelegate(QStyledItemDelegate):
+    """スプレッドシートのセルを描画する.
 
+    KEEP_BACKGROUND_ROLE が True のセルは、選択していても選択色で塗らずに背景色を見せる。
     選択していることは選択色の枠で示す。
+    UNIFORM_ROLE があるセルは、True なら ◯、False なら ... を右上に描く。
     """
 
     def paint(self, painter, option, index):
@@ -1156,18 +1171,54 @@ class KeepBackgroundDelegate(QStyledItemDelegate):
             option (QStyleOptionViewItem): 描画のオプション
             index (QModelIndex): 描画するセルのインデックス
         """
-        if not (index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected):
+        if index.data(KEEP_BACKGROUND_ROLE) and option.state & QStyle.State_Selected:
+            unselected_option = QStyleOptionViewItem(option)
+            unselected_option.state &= ~QStyle.State_Selected
+            super().paint(painter, unselected_option, index)
+
+            painter.save()
+            painter.setPen(QPen(option.palette.highlight().color(), 2))
+            painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+            painter.restore()
+
+        else:
             super().paint(painter, option, index)
 
-            return
+        is_uniform = index.data(UNIFORM_ROLE)
 
-        unselected_option = QStyleOptionViewItem(option)
-        unselected_option.state &= ~QStyle.State_Selected
-        super().paint(painter, unselected_option, index)
+        if is_uniform is not None:
+            self.paint_uniform_mark(painter, option, is_uniform)
+
+    def paint_uniform_mark(self, painter, option, is_uniform):
+        """セルの右上に、全頂点のウェイトが一致していれば ◯、平均値なら ... を描く.
+
+        Args:
+            painter (QPainter): 描画に使うペインター
+            option (QStyleOptionViewItem): 描画のオプション
+            is_uniform (bool): 全頂点のウェイトが一致していれば True
+        """
+        # UI スケールに追従するよう、セルの高さを基準にする
+        size = option.rect.height() * 0.3
+        margin = option.rect.height() * 0.12
+        mark_rect = QRectF(option.rect.right() - margin - size, option.rect.top() + margin, size, size)
+        color = option.palette.highlightedText().color() if option.state & QStyle.State_Selected else option.palette.text().color()
 
         painter.save()
-        painter.setPen(QPen(option.palette.highlight().color(), 2))
-        painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        if is_uniform:
+            painter.setPen(QPen(color, size * 0.15))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(mark_rect)
+
+        else:
+            dot_size = size * 0.28
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(color)
+
+            for i in range(3):
+                painter.drawEllipse(QRectF(mark_rect.left() + (size - dot_size) / 2 * i, mark_rect.center().y() - dot_size / 2, dot_size, dot_size))
+
         painter.restore()
 
 
@@ -1472,7 +1523,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             return
 
         obj = self.table_object
-        weight_by_name = dict(get_average_weights(obj, self.table_vertex_indices))
+        average_weights = get_average_weights(obj, self.table_vertex_indices)
+        weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+        uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
         bound_influences = set(weight_by_name)
         weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
 
@@ -1537,7 +1590,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
         digits = self.get_display_digits()
         rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
-        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences)
+        self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
 
     def restore_table_selection(self):
@@ -1662,7 +1715,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         self.table.itemChanged.connect(self.on_table_item_changed)
         self.table.cellDoubleClicked.connect(self.on_table_cell_double_clicked)
-        self.table.setItemDelegate(KeepBackgroundDelegate(self.table))
+        self.table.setItemDelegate(WeightTableDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
 
         # 最小の高さを visible_row_count 行分にし、ウィンドウを縦に広げた分だけ伸ばす
@@ -2145,7 +2198,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         return int(text) if text else self.default_display_digits
 
-    def set_table_rows(self, object_name, rows, unbound_influences=()):
+    def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
 
         1 行目は見出しで、左上にオブジェクト名、右は空欄にし、編集できないようにする。
@@ -2154,12 +2207,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         2 列目のウェイトも空欄なら編集できないようにする。
         ロックされているインフルエンスの行はグレーにする。
         表示しているオブジェクトにバインドされていないインフルエンスの行は暗いピンクにする。ロックより優先する。
+        2 列目のウェイトには、全頂点のウェイトが一致しているか平均値かを示すマークを付ける。
         セルの選択は解除する。
 
         Args:
             object_name (str): 左上に表示するオブジェクト名
             rows (list[tuple[str, str]]): (インフルエンス名, 平均ウェイト) のリスト
             unbound_influences (set[str], optional): 表示しているオブジェクトにバインドされていないインフルエンス名. Defaults to ().
+            uniform_by_name (dict[str, bool], optional): インフルエンス名をキー、全頂点のウェイトが一致しているかを値とする辞書。含まれないインフルエンスにはマークを付けない. Defaults to None.
         """
         self.unbound_influences = set(unbound_influences)
 
@@ -2188,6 +2243,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         for row_index, (influence, weight) in enumerate(rows, start=1):
             self.table.item(row_index, 0).setText(influence)
             weight_item = QTableWidgetItem(weight)
+
+            if uniform_by_name and influence in uniform_by_name:
+                weight_item.setData(UNIFORM_ROLE, uniform_by_name[influence])
 
             # 空欄のウェイトはバインドされていないか表示するオブジェクトが無いので、編集する値が無い
             if not weight:
