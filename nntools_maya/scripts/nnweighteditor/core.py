@@ -53,11 +53,17 @@ ROUND_DIGITS = 2
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
 
+# 親・子の表の「微細なウェイト値を付与」で設定するウェイト
+TINY_WEIGHT = 0.001
+
 # スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
 KEEP_BACKGROUND_ROLE = Qt.UserRole + 1
 
 # 全頂点のウェイトが一致していれば True、平均値なら False を入れるデータのロール。ウェイトが空欄のセルには入れない
 UNIFORM_ROLE = Qt.UserRole + 2
+
+# セルに表示しているジョイントのフルパスを入れるデータのロール
+JOINT_PATH_ROLE = Qt.UserRole + 3
 
 # 頂点間のウェイトの差がこの値以下なら一致しているとみなす
 UNIFORM_TOLERANCE = 0.0000001
@@ -1576,6 +1582,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
     missing_joint_color = "#7a2020"
+    zero_weight_text_color = "#3c8fb0"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -1608,6 +1615,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 表に並べているインフルエンスのうち、表示しているオブジェクトにバインドされていないもの
         self.unbound_influences = set()
+
+        # 表示しているオブジェクトの全インフルエンスの平均ウェイト。表示しているオブジェクトが無ければ空
+        self.average_weight_by_name = {}
 
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
@@ -1696,6 +1706,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         if self.table_object is None or not cmds.objExists(self.table_object):
             self.table_object = None
+            self.average_weight_by_name = {}
 
             # 表示するオブジェクトが無くても、選択しているインフルエンスと選択しているジョイントはウェイトを空欄にして表示する
             influences = selected_influences | set(selected_joints)
@@ -1707,6 +1718,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             self.set_table_rows("", [(influence, "") for influence in influences])
             self.restore_table_selection()
+            self.update_relative_tables()
             self.update_normalize_joint_color()
             self.update_weight_monitor()
 
@@ -1722,6 +1734,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         obj = self.table_object
         average_weights = get_average_weights(obj, self.table_vertex_indices)
         weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+        self.average_weight_by_name = dict(weight_by_name)
         uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
         bound_influences = set(weight_by_name)
         weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
@@ -1789,6 +1802,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
         self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
+        self.update_relative_tables()
         self.update_normalize_joint_color()
 
     def update_weight_monitor(self):
@@ -1938,6 +1952,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         pattern_grid.addWidget(self.le_exclude_pattern, 1, 1)
         pattern_grid.addWidget(QLabel("追加パターン"), 2, 0)
         pattern_grid.addWidget(self.le_add_pattern, 2, 1)
+
+        self.parent_table = self.create_relative_table()
+        self.child_table = self.create_relative_table()
+        pattern_grid.addWidget(QLabel("親"), 3, 0)
+        pattern_grid.addWidget(self.parent_table, 3, 1)
+        pattern_grid.addWidget(QLabel("子"), 4, 0)
+        pattern_grid.addWidget(self.child_table, 4, 1)
         column.addLayout(pattern_grid)
 
         self.le_include_pattern.textChanged.connect(self.update_table)
@@ -2223,6 +2244,177 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.settings.remove("weight_column_width")
         self.restore_column_widths()
+
+    def create_relative_table(self):
+        """選択しているインフルエンスの親・子を横に並べる 1 行だけの表を作成する. 編集もセルの選択もできない.
+
+        Returns:
+            QTableWidget: ヘッダーの無い 1 行の表
+        """
+        table = QTableWidget(1, 0)
+        table.horizontalHeader().hide()
+        table.horizontalHeader().setStretchLastSection(True)
+        table.verticalHeader().hide()
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.setItemDelegate(WeightTableDelegate(table))
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        table.customContextMenuRequested.connect(lambda pos: self.on_relative_table_context_menu(table, pos))
+
+        # 横スクロールバーの有無で高さが変わると下の表の位置が動くので、スクロールバーの分も確保しておく
+        row_height = self.le_add_pattern.sizeHint().height()
+        table.verticalHeader().setMinimumSectionSize(row_height)
+        table.setRowHeight(0, row_height)
+        table.setFixedHeight(row_height + table.horizontalScrollBar().sizeHint().height() + table.frameWidth() * 2)
+
+        return table
+
+    def update_relative_tables(self):
+        """スプレッドシートで選択しているインフルエンスの親と子のジョイントを表示する.
+
+        複数選択していれば、それぞれの親と子を重複を除いて並べる。
+        親と子は正規化対象の親のみ・子のみと同じく、間にジョイント以外のノードがあっても辿る。
+        """
+        parents = []
+        children = []
+
+        for influence in self.get_selected_influences():
+            for path in cmds.ls(influence, long=True):
+                parents.extend(_get_ancestor_joints(path)[:1])
+                children.extend(_get_child_joints(path))
+
+        self.set_relative_table_joints(self.parent_table, list(dict.fromkeys(parents)))
+        self.set_relative_table_joints(self.child_table, list(dict.fromkeys(children)))
+
+    def set_relative_table_joints(self, table, paths):
+        """親・子の表にジョイントを並べる.
+
+        表示しているオブジェクトにバインドされていないジョイントのセルは暗いピンクにする。
+        バインド済みで平均ウェイトが 0 なら文字を暗い水色にする。
+
+        Args:
+            table (QTableWidget): 親・子の表
+            paths (list[str]): 並べるジョイントのフルパス
+        """
+        table.clearContents()
+        table.setColumnCount(len(paths))
+
+        metrics = table.fontMetrics()
+        padding = metrics.horizontalAdvance("00")
+
+        for column_index, path in enumerate(paths):
+            # スプレッドシートのインフルエンス名 (partialPathName) と揃えるため、cmds.ls で一意な最短名にする
+            name = cmds.ls(path)[0]
+            item = QTableWidgetItem(name)
+            item.setData(JOINT_PATH_ROLE, path)
+
+            if self.table_object is not None:
+                if name not in self.average_weight_by_name:
+                    item.setBackground(QColor(self.unbound_row_color))
+                elif self.average_weight_by_name[name] == 0.0:
+                    item.setForeground(QColor(self.zero_weight_text_color))
+
+            table.setItem(0, column_index, item)
+            table.setColumnWidth(column_index, metrics.horizontalAdvance(name) + padding)
+
+    def on_relative_table_context_menu(self, table, pos):
+        """親・子の表のセルのコンテキストメニューを表示する.
+
+        バインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        バインド済みなら、スプレッドシートとシーンで選択する項目を表示し、ウェイトが 0 なら微細なウェイト値を付与する項目も加える。
+
+        Args:
+            table (QTableWidget): 右クリックした表
+            pos (QPoint): 右クリックした位置。表のビューポート座標
+        """
+        item = table.itemAt(pos)
+
+        if item is None or self.table_object is None:
+
+            return
+
+        name = item.text()
+        path = item.data(JOINT_PATH_ROLE)
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        if name not in self.average_weight_by_name:
+            add_influence_action = menu.addAction("インフルエンスを追加")
+            add_influence_action.triggered.connect(lambda *args: self.add_relative_influence(path))
+
+        else:
+            select_influence_action = menu.addAction("インフルエンスを選択")
+            select_influence_action.triggered.connect(lambda *args: self.select_table_influence(name))
+            select_joint_action = menu.addAction("シーンで選択")
+            select_joint_action.triggered.connect(lambda *args: self.select_scene_joint(path))
+
+            if self.average_weight_by_name[name] == 0.0:
+                tiny_weight_action = menu.addAction("微細なウェイト値を付与")
+                tiny_weight_action.triggered.connect(lambda *args: self.set_tiny_weight(name))
+
+        menu.popup(table.viewport().mapToGlobal(pos))
+
+    def select_table_influence(self, influence):
+        """スプレッドシートでインフルエンスだけを選択する. 表示していなければ、選択したインフルエンスとして表に加わる.
+
+        Args:
+            influence (str): 選択するインフルエンス名
+        """
+        self.selected_cells = {(influence, 0)}
+        self.update_table()
+
+    def select_scene_joint(self, joint):
+        """シーンでジョイントを置き換え選択する.
+
+        Args:
+            joint (str): 選択するジョイントのフルパス
+        """
+        if cmds.objExists(joint):
+            cmds.select(joint, replace=True)
+
+    @deco.undo_chunk
+    def set_tiny_weight(self, influence):
+        """表示しているオブジェクトの表の対象頂点で、インフルエンスに TINY_WEIGHT のウェイトを設定する.
+
+        対象頂点は表の平均と同じで、頂点を選択していなければ全頂点。
+        ウェイトを持たせることが目的なので、正規化対象の UI によらず他のインフルエンスから比率で引く。丸めもしない。
+
+        Args:
+            influence (str): ウェイトを設定するインフルエンス名
+        """
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+
+            return
+
+        if is_influence_locked(influence):
+            cmds.warning("%s がロックされているため編集しません" % influence)
+
+            return
+
+        vertex_indices = self.table_vertex_indices
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(self.table_object, vertex=True)))
+
+        edit_weights(self.table_object, vertex_indices, [influence], EDIT_SET, TINY_WEIGHT, NORMALIZE_ALL, False)
+        self.update_table()
+
+    @deco.undo_chunk
+    def add_relative_influence(self, joint):
+        """親・子の表のジョイントを、表示しているオブジェクトにウェイト 0 で追加する. 既存のウェイトは変更しない.
+
+        Args:
+            joint (str): 追加するジョイントのフルパス
+        """
+        if self.table_object is None or not cmds.objExists(joint) or not is_skinned_mesh(self.table_object):
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), [joint])
+        self.update_table()
 
     def create_separator(self):
         """グループの区切りの水平線を作成する.
@@ -2651,6 +2843,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         deselected_influences = set(influence for influence, _ in self.selected_cells) - set(influence for influence, _ in selected_cells)
         self.selected_cells = selected_cells
+        self.update_relative_tables()
 
         if deselected_influences:
             QTimer.singleShot(0, self.update_table_after_mouse_release)
