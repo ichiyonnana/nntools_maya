@@ -1819,7 +1819,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         # 2 列目の右端をドラッグすると合計の幅が変わるので、幅は 1 列目に合わせて変えるだけにする
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self.table.installEventFilter(self)
+        self.table.viewport().installEventFilter(self)
         self.table.horizontalHeader().sectionResized.connect(self.on_column_resized)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
@@ -2690,7 +2690,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
 
     def eventFilter(self, watched, event):
-        """スプレッドシートの幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+        """スプレッドシートの表示領域の幅が変わったら、2 列目の幅はそのままで 1 列目の幅を増減する.
+
+        表示領域の幅は、ウィンドウの幅のほかに、行数の桁が変わって行番号の幅が変わったときにも変わる。
 
         Args:
             watched (QObject): イベントの送り先
@@ -2699,12 +2701,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         Returns:
             bool: イベントを処理済みにするなら True
         """
-        if watched is self.table and event.type() == QEvent.Resize and event.oldSize().width() >= 0:
-            delta = event.size().width() - event.oldSize().width()
-
-            # この時点ではビューポートの幅が古いので、on_column_resized で 2 列目を合わせない
+        if event.type() == QEvent.Resize and watched is self.table.viewport():
+            # 2 列目の幅を保つため、on_column_resized で 2 列目を合わせない
             self.is_adjusting_columns = True
-            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), self.table.columnWidth(0) + delta))
+            self.table.setColumnWidth(0, max(self.table.horizontalHeader().minimumSectionSize(), event.size().width() - self.table.columnWidth(1)))
             self.is_adjusting_columns = False
 
         return super(NN_ToolWindow, self).eventFilter(watched, event)
