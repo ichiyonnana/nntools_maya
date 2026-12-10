@@ -43,6 +43,8 @@ EDIT_ROUND = "round"
 # 正規化対象
 NORMALIZE_ALL = "all"
 NORMALIZE_PARENT = "parent"
+NORMALIZE_CHILD = "child"
+NORMALIZE_SPECIFIED = "specified"
 NORMALIZE_NONE = "none"
 
 # 編集後に丸める単位の桁数
@@ -347,6 +349,26 @@ def _get_ancestor_joints(node):
     return ancestors
 
 
+def _get_child_joints(node):
+    """子のジョイントを取得する。間にジョイント以外のノードがあれば、その下で最初に見つかるジョイントを子とする
+
+    Args:
+        node (str): ノード名
+
+    Returns:
+        list[str]: 子のジョイントのフルパス
+    """
+    joints = []
+
+    for child in cmds.listRelatives(node, children=True, type="transform", fullPath=True) or []:
+        if cmds.objectType(child) == "joint":
+            joints.append(child)
+        else:
+            joints.extend(_get_child_joints(child))
+
+    return joints
+
+
 def _ask_full_weight_destination(influence, bound_influences):
     """インフルエンスのウェイトが 100% の頂点のウェイトの移し先をダイアログでユーザーに選ばせる
 
@@ -608,16 +630,110 @@ def _round_weights(row, normalize, locked_columns):
     return row
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights):
+def _find_joints(name):
+    """入力された名前に一致するジョイントを探す
+
+    Args:
+        name (str): ジョイント名。入力途中などで不正な名前でもよい
+
+    Returns:
+        list[str]: ジョイントのフルパス。空か不正な名前なら空
+    """
+    if not name:
+
+        return []
+
+    try:
+
+        return cmds.ls(name, type="joint", long=True)
+
+    except RuntimeError:
+        # 末尾が : の名前や空白を含む名前など、ノード名として解釈できない
+
+        return []
+
+
+def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normalize_joint):
+    """正規化対象が親のみ・子のみ・指定のときに、各インフルエンスが増減分をやり取りする相手を求める
+
+    相手がいないインフルエンスは警告を出して省く。
+
+    Args:
+        influence_paths (list[str]): 編集するインフルエンスのフルパス
+        bound_paths (list[str]): skinCluster のインフルエンスのフルパス
+        normalize_mode (str): 正規化対象。NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED
+        normalize_joint (str): NORMALIZE_SPECIFIED で相手にするジョイント名
+
+    Returns:
+        dict[str, list[str]]: インフルエンスのフルパスをキー、相手のジョイントのフルパスのリストを値とする辞書。子のみ以外の相手は 1 つ
+    """
+    partners_by_influence = {}
+
+    if normalize_mode == NORMALIZE_SPECIFIED:
+        specified_joints = _find_joints(normalize_joint)
+
+        if len(specified_joints) != 1:
+            cmds.warning("正規化対象に指定したジョイントが%sため編集しません: %s" % ("複数ある" if specified_joints else "見つからない", normalize_joint))
+
+            return {}
+
+        if specified_joints[0] not in bound_paths:
+            cmds.warning("正規化対象に指定した %s がバインドされていないため編集しません" % specified_joints[0])
+
+            return {}
+
+    for path in influence_paths:
+        if normalize_mode == NORMALIZE_CHILD:
+            partners = [child for child in _get_child_joints(path) if child in bound_paths and not is_influence_locked(child)]
+
+            if not partners:
+                cmds.warning("%s にバインド済みでロックされていない子のジョイントが無いため編集しません" % path)
+                continue
+
+        elif normalize_mode == NORMALIZE_SPECIFIED:
+            partners = specified_joints
+
+            if path == partners[0]:
+                cmds.warning("%s は正規化対象に指定したジョイント自身のため編集しません" % path)
+                continue
+
+            if is_influence_locked(partners[0]):
+                cmds.warning("正規化対象に指定した %s がロックされているため編集しません" % partners[0])
+                continue
+
+        else:
+            partners = _get_ancestor_joints(path)[:1]
+
+            if not partners:
+                cmds.warning("%s に親のジョイントが無いため編集しません" % path)
+                continue
+
+            if partners[0] not in bound_paths:
+                cmds.warning("%s の親 %s がバインドされていないため編集しません" % (path, partners[0]))
+                continue
+
+            if is_influence_locked(partners[0]):
+                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, partners[0]))
+                continue
+
+        partners_by_influence[path] = partners
+
+    return partners_by_influence
+
+
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
     正規化対象が全部なら、編集対象の合計が 1.0 以上の場合は編集対象だけで 1.0 になるよう割り、
     1.0 未満の場合は残りを編集対象以外に現在の比率で配分する。
     正規化対象が親のみなら、増減分を各インフルエンスの親（最も近い祖先のジョイント）とやり取りし、親のウェイトが 0 になったらそれ以上増やさない。
-    skinCluster に無いインフルエンスと親は追加する。
+    正規化対象が指定なら、親の代わりに normalize_joint とやり取りする。
+    正規化対象が子のみなら、skinCluster にあってロックされていない子のジョイントと、子の現在のウェイトの比率でやり取りする。
+    子のウェイトの合計が 0 になったらそれ以上増やさない。減らすときに相手の子が複数あってウェイトがすべて 0 なら、配分先が決まらないので編集しない。
+    skinCluster に無いインフルエンスは追加する。やり取りする相手の親・子・normalize_joint は追加せず、skinCluster に無ければそのインフルエンスを編集しない。
     ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
-    親のみで親がロックされているインフルエンスは編集しない。
+    親のみで親がロックされているインフルエンス、指定で normalize_joint がロックされているインフルエンスは編集しない。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -625,35 +741,28 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         influences (list[str]): 編集するインフルエンス名
         mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
         value (float): 設定・加算する値
-        normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_NONE
+        normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         round_weights (bool): True なら編集後に全インフルエンスのウェイトを丸める
+        normalize_joint (str, optional): 正規化対象が指定のときにウェイトをやり取りするジョイント名. Defaults to None.
 
     Returns:
-        bool: 親のウェイトが足りずに増やせなかった頂点があれば True
+        tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
     """
     skincluster = _get_skincluster(obj)
     influence_paths = [path for path in cmds.ls(influences, long=True) if not is_influence_locked(path)]
-    parent_by_influence = {}
+    bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
+    uses_partners = normalize_mode in (NORMALIZE_PARENT, NORMALIZE_CHILD, NORMALIZE_SPECIFIED)
+    partners_by_influence = {}
 
-    if normalize_mode == NORMALIZE_PARENT:
-        for path in influence_paths:
-            ancestors = _get_ancestor_joints(path)
-
-            if not ancestors:
-                cmds.warning("%s に親のジョイントが無いため編集しません" % path)
-            elif is_influence_locked(ancestors[0]):
-                cmds.warning("%s の親 %s がロックされているため編集しません" % (path, ancestors[0]))
-            else:
-                parent_by_influence[path] = ancestors[0]
-
-        influence_paths = list(parent_by_influence)
+    if uses_partners:
+        partners_by_influence = _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normalize_joint)
+        influence_paths = list(partners_by_influence)
 
     if not influence_paths:
 
-        return False
+        return False, False
 
-    bound_paths = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
-    missing = [path for path in dict.fromkeys(influence_paths + list(parent_by_influence.values())) if path not in bound_paths]
+    missing = [path for path in influence_paths if path not in bound_paths]
 
     if missing:
         _add_influences(skincluster, missing)
@@ -662,7 +771,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     influence_dps = fn_skin.influenceObjects()
     column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
     target_columns = [column_by_path[path] for path in influence_paths]
-    parent_columns = {column_by_path[path]: column_by_path[parent] for path, parent in parent_by_influence.items()}
+    partner_columns = {column_by_path[path]: [column_by_path[partner] for partner in partners] for path, partners in partners_by_influence.items()}
 
     fn_comp = om.MFnSingleIndexedComponent()
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
@@ -673,6 +782,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
     other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
     limited = False
+    undistributed = False
 
     for v in range(len(vertex_indices)):
         start = v * influence_count
@@ -699,17 +809,37 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 scale = (available - target_sum) / other_sum
                 row = [new_values[c] if c in new_values else row[c] if c in locked_columns else row[c] * scale for c in range(influence_count)]
 
-        elif normalize_mode == NORMALIZE_PARENT:
+        elif uses_partners:
+            skipped_count = 0
+
             for c in target_columns:
-                parent_column = parent_columns[c]
+                columns = partner_columns[c]
+                partner_sum = sum(row[p] for p in columns)
                 delta = new_values[c] - row[c]
 
-                if delta > row[parent_column]:
-                    delta = row[parent_column]
-                    limited = True
+                if delta > partner_sum:
+                    # 浮動小数点の誤差による不足は、足りなかったとはみなさない
+                    limited = limited or delta - partner_sum >= PRUNE_THRESHOLD
+                    delta = partner_sum
+
+                if len(columns) > 1 and delta < 0.0 and partner_sum == 0.0:
+                    undistributed = True
+                    skipped_count += 1
+                    continue
 
                 row[c] += delta
-                row[parent_column] -= delta
+
+                if len(columns) == 1:
+                    row[columns[0]] -= delta
+                elif partner_sum > 0.0:
+                    scale = (partner_sum - delta) / partner_sum
+
+                    for p in columns:
+                        row[p] *= scale
+
+            # 編集しなかった頂点は丸めもしない
+            if skipped_count == len(target_columns):
+                continue
 
         else:
             for c in target_columns:
@@ -724,7 +854,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
-    return limited
+    return limited, undistributed
 
 
 def _modify_vertex_weights(obj, vertex_indices, modify):
@@ -1445,6 +1575,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
+    missing_joint_color = "#7a2020"
 
     def __init__(self, parent=None):
         """コンストラクタ.
@@ -1578,6 +1709,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             self.set_table_rows("", [(influence, "") for influence in influences])
             self.restore_table_selection()
+            self.update_normalize_joint_color()
             self.update_weight_monitor()
 
             return
@@ -1659,6 +1791,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
         self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
+        self.update_normalize_joint_color()
 
     def update_weight_monitor(self):
         """リアルタイム更新が有効なら表示しているオブジェクトの skinCluster を監視し、そうでなければ監視をやめる."""
@@ -1902,21 +2035,30 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.rb_normalize_all = QRadioButton("全部")
         self.rb_normalize_parent = QRadioButton("親のみ")
-        self.rb_normalize_none = QRadioButton("正規化しない")
+        self.rb_normalize_child = QRadioButton("子のみ")
+        self.rb_normalize_specified = QRadioButton("指定")
+        self.rb_normalize_none = QRadioButton("なし")
+        self.le_normalize_joint = QLineEdit()
+        self.le_normalize_joint.textChanged.connect(self.update_normalize_joint_color)
+        self.le_normalize_joint.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.le_normalize_joint.customContextMenuRequested.connect(self.on_normalize_joint_context_menu)
         self.rb_normalize_all.setChecked(True)
 
         normalize_group = QButtonGroup(self)
         normalize_row = QHBoxLayout()
         normalize_row.setSpacing(spacing)
 
-        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_none):
+        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_specified, self.rb_normalize_none):
             normalize_group.addButton(radio_button)
             normalize_row.addWidget(radio_button)
 
+        normalize_row.insertWidget(normalize_row.indexOf(self.rb_normalize_none), self.le_normalize_joint, 1)
         column.addLayout(normalize_row)
 
         self.rb_normalize_all.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_parent.clicked.connect(self.on_normalize_mode_changed)
+        self.rb_normalize_child.clicked.connect(self.on_normalize_mode_changed)
+        self.rb_normalize_specified.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_none.clicked.connect(self.on_normalize_mode_changed)
 
         column.addWidget(self.create_separator())
@@ -1965,7 +2107,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         return {
             "sort": {"weight": self.rb_sort_by_weight, "name": self.rb_sort_by_name, "full_path": self.rb_sort_by_full_path},
             "edit_mode": {EDIT_SET: self.rb_edit_set, EDIT_ADD: self.rb_edit_add, EDIT_ADD_PERCENT: self.rb_edit_add_percent},
-            "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_NONE: self.rb_normalize_none},
+            "normalize": {NORMALIZE_ALL: self.rb_normalize_all, NORMALIZE_PARENT: self.rb_normalize_parent, NORMALIZE_CHILD: self.rb_normalize_child, NORMALIZE_SPECIFIED: self.rb_normalize_specified, NORMALIZE_NONE: self.rb_normalize_none},
             }
 
     def get_default_settings(self):
@@ -1978,6 +2120,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings["realtime_update"] = True
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
+        settings["normalize_joint"] = ""
 
         return settings
 
@@ -2000,6 +2143,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "display_digits" in settings:
                 self.le_display_digits.setText(str(settings["display_digits"]))
+
+            if "normalize_joint" in settings:
+                self.le_normalize_joint.setText(str(settings["normalize_joint"]))
 
         finally:
             self.is_applying_settings = False
@@ -2037,6 +2183,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             settings[key] = next(value for value, button in buttons.items() if button.isChecked())
 
         settings["display_digits"] = self.le_display_digits.text()
+        settings["normalize_joint"] = self.le_normalize_joint.text()
 
         try:
             os.makedirs(os.path.dirname(settings_path), exist_ok=True)
@@ -2057,6 +2204,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 button.toggled.connect(self.save_settings)
 
         self.le_display_digits.textChanged.connect(self.save_settings)
+        self.le_normalize_joint.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
         """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックも戻す.
@@ -2107,17 +2255,101 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """ラジオボタンで選んでいる正規化対象を取得する.
 
         Returns:
-            str: NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_NONE
+            str: NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         """
         if self.rb_normalize_parent.isChecked():
 
             return NORMALIZE_PARENT
+
+        if self.rb_normalize_child.isChecked():
+
+            return NORMALIZE_CHILD
+
+        if self.rb_normalize_specified.isChecked():
+
+            return NORMALIZE_SPECIFIED
 
         if self.rb_normalize_none.isChecked():
 
             return NORMALIZE_NONE
 
         return NORMALIZE_ALL
+
+    def get_unbound_normalize_joint(self):
+        """正規化対象の指定に入力しているジョイントが、表示しているオブジェクトにバインドされていなければ取得する.
+
+        Returns:
+            str: ジョイントのフルパス。バインド済みか、ジョイントを 1 つに特定できないか、表示しているオブジェクトが無ければ None
+        """
+        name = self.le_normalize_joint.text().strip()
+
+        if not name or self.table_object is None or not cmds.objExists(self.table_object) or not is_skinned_mesh(self.table_object):
+
+            return None
+
+        joints = _find_joints(name)
+
+        if len(joints) != 1:
+
+            return None
+
+        bound_paths = cmds.ls(cmds.skinCluster(_get_skincluster(self.table_object), q=True, influence=True), long=True)
+
+        return None if joints[0] in bound_paths else joints[0]
+
+    def update_normalize_joint_color(self, *args):
+        """正規化対象の指定に入力しているジョイントが存在しなければエディットボックスを暗い赤、バインドされていなければ暗いピンクにする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        name = self.le_normalize_joint.text().strip()
+
+        if name and not _find_joints(name):
+            color = self.missing_joint_color
+        elif self.get_unbound_normalize_joint():
+            color = self.unbound_row_color
+        else:
+            color = None
+
+        style = "background-color: %s;" % color if color else ""
+
+        if self.le_normalize_joint.styleSheet() != style:
+            self.le_normalize_joint.setStyleSheet(style)
+
+    def on_normalize_joint_context_menu(self, pos):
+        """正規化対象の指定のエディットボックスのコンテキストメニューを表示する.
+
+        入力しているジョイントがバインドされていなければ、インフルエンスを追加する項目だけを表示する。それ以外ではメニューを出さない。
+
+        Args:
+            pos (QPoint): 右クリックした位置。エディットボックスの座標
+        """
+        if not self.get_unbound_normalize_joint():
+
+            return
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        add_influence_action = menu.addAction("インフルエンスを追加")
+        add_influence_action.triggered.connect(self.on_add_normalize_joint)
+        menu.popup(self.le_normalize_joint.mapToGlobal(pos))
+
+    @deco.undo_chunk
+    def on_add_normalize_joint(self, *args):
+        """正規化対象の指定に入力しているジョイントを、表示しているオブジェクトにウェイト 0 で追加する. 既存のウェイトは変更しない.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        joint = self.get_unbound_normalize_joint()
+
+        if joint is None:
+
+            return
+
+        _add_influences(_get_skincluster(self.table_object), [joint])
+        self.update_table()
 
     def on_normalize_mode_changed(self, *args):
         """正規化対象の切り替え.
@@ -2241,10 +2473,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_mode = self.get_normalize_mode()
         self.disable_normalization_if_needed(obj)
 
-        limited = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked())
+        normalize_joint = self.le_normalize_joint.text().strip()
+        limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint)
 
         if limited:
-            cmds.warning("親のウェイトが0のためこれ以上増やせません。")
+            partner_label = {NORMALIZE_PARENT: "親", NORMALIZE_CHILD: "子", NORMALIZE_SPECIFIED: normalize_joint}[normalize_mode]
+            cmds.warning("%sのウェイトが0のためこれ以上増やせません。" % partner_label)
+
+        if undistributed:
+            cmds.warning("子のウェイトがすべて0の頂点は、配分先が決まらないため減らせません。")
 
         self.update_table()
 
@@ -2469,7 +2706,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         replace_action = menu.addAction("インフルエンスの置換")
         replace_action.triggered.connect(self.on_replace_influences)
+
+        # 指定できるのは 1 つなので、選択ではなく右クリックした行のジョイントを対象にする
+        if clicked_influence_item and _find_joints(clicked_influence_item.text()):
+            clicked_influence = clicked_influence_item.text()
+            specify_action = menu.addAction("正規化対象に指定")
+            specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(clicked_influence))
+
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def specify_normalize_joint(self, joint):
+        """正規化対象を指定に切り替え、ジョイントをエディットボックスに入れる.
+
+        Args:
+            joint (str): 正規化対象に指定するジョイント名
+        """
+        self.le_normalize_joint.setText(joint)
+        self.rb_normalize_specified.setChecked(True)
+        self.on_normalize_mode_changed()
 
     def on_replace_influences(self, *args):
         """表示しているオブジェクトで、スプレッドシートで選択しているインフルエンスを置換前に入れたインフルエンスの置換ダイアログを開く.
