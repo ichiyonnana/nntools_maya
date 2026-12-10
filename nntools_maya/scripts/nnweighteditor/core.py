@@ -995,6 +995,28 @@ def _restore_weights(obj, backup, vertex_indices=None):
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
+def _snapshot_weights(obj, skincluster):
+    """現在のウェイトを snapshotState で保存し、Undo / Redo でここを通るときに復元されるようにする
+
+    Undo できない編集の前後でそれぞれ呼ぶ。
+    skinCluster の正規化が Interactive のまま復元すると Maya が正規化し直して警告を出すので、復元の間も None になるよう保存の前後で切り替える。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        skincluster (str): obj の skinCluster
+    """
+    normalize_attr = skincluster + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    cmds.snapshotState(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
+
+
 def transfer_weight(source, targets, vertex_indices_by_target=None):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
@@ -1075,6 +1097,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                 else:
                     target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
+                # deformerWeights のインポートは Undo してもウェイトが元に戻らない
+                _snapshot_weights(target, target_skincluster)
+
                 cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
                 _clear_weights_except(target, target_skincluster, influences)
                 cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
@@ -1086,6 +1111,8 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                     transfer_vertices = set(vertex_indices)
                     vertex_count = cmds.polyEvaluate(target, vertex=True)
                     _restore_weights(target, backup, [v for v in range(vertex_count) if v not in transfer_vertices])
+
+                _snapshot_weights(target, target_skincluster)
 
             except Exception:
                 # このターゲットを転送前の状態に戻す
