@@ -2646,7 +2646,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def apply_edit(self, mode, value, influences):
         """選択頂点で指定したインフルエンスのウェイトを編集し、表を更新する.
 
-        頂点を選択していない場合は何もしない。
+        オブジェクトだけを選択している場合は全頂点を編集する。
         表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
 
         Args:
@@ -2656,7 +2656,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+            self.update_table()
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
             self.update_table()
 
             return
@@ -2710,12 +2718,21 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_prune(self, *args):
         """選択頂点で PRUNE_THRESHOLD 未満のウェイトを 0 にする. 正規化しない以外なら正規化する.
 
+        オブジェクトだけを選択している場合は全頂点を対象にする。
+
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
 
             return
 
@@ -2727,12 +2744,21 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_normalize(self, *args):
         """選択頂点のウェイトを正規化する.
 
+        オブジェクトだけを選択している場合は全頂点を対象にする。
+
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
         obj, vertex_indices = get_selected_object_and_vertices()
 
-        if obj is None or not vertex_indices or not is_skinned_mesh(obj):
+        if obj is None or not is_skinned_mesh(obj):
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
 
             return
 
