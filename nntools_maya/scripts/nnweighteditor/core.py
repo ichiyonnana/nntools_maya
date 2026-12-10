@@ -2612,6 +2612,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """スプレッドシートのウェイトのセルを書き換えたら、その値で Set する.
 
         書き換えたセルの行が表の選択に含まれていれば、選択しているすべてのインフルエンスにその値を Set する。
+        1 より大きい値は百分率として扱う (56 なら 0.56)。
         正規化対象と編集後の Round は UI に従う。
 
         Args:
@@ -2628,6 +2629,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             value = float(item.text())
         except ValueError:
             value = None
+
+        if value is not None and value > 1:
+            value /= 100
 
         selected_influences = self.get_selected_influences()
         influences = selected_influences if influence in selected_influences else [influence]
