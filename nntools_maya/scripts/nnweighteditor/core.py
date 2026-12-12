@@ -2067,12 +2067,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_row = QHBoxLayout()
         normalize_row.setSpacing(spacing)
 
-        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_specified, self.rb_normalize_none):
+        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_none):
             normalize_group.addButton(radio_button)
             normalize_row.addWidget(radio_button)
 
-        normalize_row.insertWidget(normalize_row.indexOf(self.rb_normalize_none), self.le_normalize_joint, 1)
         column.addLayout(normalize_row)
+
+        normalize_group.addButton(self.rb_normalize_specified)
+        normalize_specified_row = QHBoxLayout()
+        normalize_specified_row.setSpacing(spacing)
+        normalize_specified_row.addWidget(self.rb_normalize_specified)
+        normalize_specified_row.addWidget(self.le_normalize_joint, 1)
+        column.addLayout(normalize_specified_row)
 
         self.rb_normalize_all.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_parent.clicked.connect(self.on_normalize_mode_changed)
