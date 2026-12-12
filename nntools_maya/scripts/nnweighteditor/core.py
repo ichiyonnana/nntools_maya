@@ -1,4 +1,5 @@
 """ツールの概要."""
+import contextlib
 import decimal
 import json
 import math
@@ -14,14 +15,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider, QListWidget, QListWidgetItem
     from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF, QPointF
-    from PySide6.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath
+    from PySide6.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath, QLinearGradient, QPolygonF
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider, QListWidget, QListWidgetItem
     from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF, QPointF
-    from PySide2.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath
+    from PySide2.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath, QLinearGradient, QPolygonF
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -40,6 +41,7 @@ EDIT_SET = "set"
 EDIT_ADD = "add"
 EDIT_ADD_PERCENT = "add_percent"
 EDIT_ROUND = "round"
+EDIT_LEVELS = "levels"
 
 # 正規化対象
 NORMALIZE_ALL = "all"
@@ -80,6 +82,16 @@ SOFT_SELECT_VOLUME = 0
 SOFT_SELECT_SURFACE = 1
 SOFT_SELECT_GLOBAL = 2
 SOFT_SELECT_OBJECT = 3
+
+# レベル補正の初期値。(入力の黒, ガンマ, 入力の白, 出力の黒, 出力の白)。この値ならウェイトは変わらない
+DEFAULT_LEVELS = (0.0, 1.0, 1.0, 0.0, 1.0)
+
+# レベル補正のガンマの範囲 (Photoshop と同じ)
+LEVELS_MIN_GAMMA = 0.1
+LEVELS_MAX_GAMMA = 9.99
+
+# レベル補正の入力の黒と白の最小の間隔
+LEVELS_MIN_RANGE = 0.01
 
 
 def _get_skincluster(obj):
@@ -707,7 +719,7 @@ def zero_weights_on_unselected_vertices(influences):
     return found
 
 
-def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights):
+def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable=True):
     """ウェイトを正規化せずにそのまま設定する. snapshotState で Undo できるようにする.
 
     ウェイトはこのモジュールで正規化済みなので、skinCluster の正規化が Interactive でも設定の間だけ None にする。
@@ -721,6 +733,7 @@ def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights):
         influence_indices (om.MIntArray): インフルエンスの influenceObjects() での並び順の番号。weights の列の順。
             setWeights は論理インデックスではなくこの番号を受け取るので、論理インデックスが連続していない skinCluster では両者が食い違う
         weights (list[float]): 頂点ごとに influence_indices の順で並べたウェイト
+        undoable (bool, optional): False なら snapshotState を使わず、Undo できない書き込みにする. Defaults to True.
     """
     normalize_attr = fn_skin.name() + ".normalizeWeights"
     normalize_mode = cmds.getAttr(normalize_attr)
@@ -728,7 +741,10 @@ def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights):
     if normalize_mode != 0:
         cmds.setAttr(normalize_attr, 0)
 
-    with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
+    if undoable:
+        with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
+            fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
+    else:
         fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
 
     if normalize_mode != 0:
@@ -740,8 +756,9 @@ def _edit_target_value(weight, mode, value):
 
     Args:
         weight (float): 現在のウェイト
-        mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
-        value (float): 設定・加算する値。Add% では現在のウェイトに対する割合。Round では使わない
+        mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND / EDIT_LEVELS
+        value (float | tuple[float, float, float, float, float]): 設定・加算する値。Add% では現在のウェイトに対する割合。Round では使わない。
+            Levels では DEFAULT_LEVELS と同じ並びのレベル補正の値
 
     Returns:
         float: 0.0 - 1.0 に収めた新しいウェイト
@@ -752,10 +769,30 @@ def _edit_target_value(weight, mode, value):
         new_weight = weight + value
     elif mode == EDIT_ROUND:
         new_weight = _round_half_up(weight)
+    elif mode == EDIT_LEVELS:
+        new_weight = apply_levels(weight, value)
     else:
         new_weight = weight * (1.0 + value)
 
     return max(0.0, min(1.0, new_weight))
+
+
+def apply_levels(weight, levels):
+    """Photoshop のレベル補正と同じ式でウェイトを変換する
+
+    入力の黒以下は 0、入力の白以上は 1 として間を伸ばし、ガンマをかけてから出力の黒 - 白の範囲に収める。
+
+    Args:
+        weight (float): 変換するウェイト
+        levels (tuple[float, float, float, float, float]): DEFAULT_LEVELS と同じ並びの (入力の黒, ガンマ, 入力の白, 出力の黒, 出力の白)
+
+    Returns:
+        float: 変換したウェイト
+    """
+    in_black, gamma, in_white, out_black, out_white = levels
+    x = min(max((weight - in_black) / (in_white - in_black), 0.0), 1.0) ** (1.0 / gamma)
+
+    return out_black + (out_white - out_black) * x
 
 
 def _round_half_up(value):
@@ -895,7 +932,7 @@ def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normal
     return partners_by_influence
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None):
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
@@ -909,17 +946,20 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
     親のみで親がロックされているインフルエンス、指定で normalize_joint がロックされているインフルエンスは編集しない。
     blend_ratios を指定すると、正規化・丸めまで済ませた編集後のウェイトと編集前のウェイトを頂点ごとにその比率で混ぜる。
+    base_weights を指定すると、現在のウェイトの代わりにそのウェイトを編集前のウェイトとして編集する。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int]): 編集する頂点のインデックス
         influences (list[str]): 編集するインフルエンス名
-        mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
-        value (float): 設定・加算する値
+        mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND / EDIT_LEVELS
+        value (float | tuple[float, float, float, float, float]): 設定・加算する値。EDIT_LEVELS では DEFAULT_LEVELS と同じ並びのレベル補正の値
         normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         round_weights (bool): True なら編集後に全インフルエンスのウェイトを丸める
         normalize_joint (str, optional): 正規化対象が指定のときにウェイトをやり取りするジョイント名. Defaults to None.
         blend_ratios (list[float], optional): vertex_indices の順に並べた、編集後のウェイトを適用する比率 (0.0 - 1.0)。省略時はすべて 1.0. Defaults to None.
+        base_weights (tuple[list[str], om.MDoubleArray], optional): 編集前のウェイトとして使う _backup_weights の返り値。省略時は現在のウェイト. Defaults to None.
+        undoable (bool, optional): False なら Undo できない書き込みにする. Defaults to True.
 
     Returns:
         tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
@@ -953,8 +993,13 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
     fn_comp.addElements(vertex_indices)
 
-    weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
-    weights = list(weights)
+    if base_weights is None:
+        weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+        weights = list(weights)
+    else:
+        influence_count = len(influence_dps)
+        weights = _backup_rows(base_weights, column_by_path, influence_count, vertex_indices)
+
     locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
     other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
     limited = False
@@ -1032,7 +1077,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     influence_indices = om.MIntArray(range(len(influence_dps)))
 
-    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
+    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable)
 
     return limited, undistributed
 
@@ -1245,6 +1290,49 @@ def _backup_weights(obj):
     return influences, weights
 
 
+def _backup_rows(backup, column_by_path, influence_count, vertex_indices):
+    """_backup_weights で取得したウェイトを、現在の skinCluster のインフルエンスの並びに並べ替える
+
+    取得した後で追加されたインフルエンスのウェイトは 0 にする。
+
+    Args:
+        backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
+        column_by_path (dict[str, int]): 現在のインフルエンスのフルパスと influenceObjects() での並び順の番号
+        influence_count (int): 現在のインフルエンスの数
+        vertex_indices (list[int]): 取り出す頂点のインデックス
+
+    Returns:
+        list[float]: vertex_indices の頂点ごとに現在のインフルエンスの順で並べたウェイト
+    """
+    backup_influences, backup_weights = backup
+    backup_columns = [column_by_path[influence] for influence in backup_influences]
+    backup_count = len(backup_influences)
+    weights = []
+
+    for v in vertex_indices:
+        row = [0.0] * influence_count
+
+        for i, column in enumerate(backup_columns):
+            row[column] = backup_weights[v * backup_count + i]
+
+        weights.extend(row)
+
+    return weights
+
+
+@contextlib.contextmanager
+def _without_undo():
+    """ブロック内の操作を Undo キューに記録しない. それまでの Undo キューは残す."""
+    undo_enabled = cmds.undoInfo(q=True, stateWithoutFlush=True)
+    cmds.undoInfo(stateWithoutFlush=False)
+
+    try:
+        yield
+
+    finally:
+        cmds.undoInfo(stateWithoutFlush=undo_enabled)
+
+
 def _restore_weights(obj, backup, vertex_indices=None):
     """_backup_weights で取得したウェイトを正規化せずに書き戻す
 
@@ -1255,7 +1343,6 @@ def _restore_weights(obj, backup, vertex_indices=None):
         backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
         vertex_indices (list[int], optional): 書き戻す頂点のインデックス。省略時は全頂点. Defaults to None.
     """
-    backup_influences, backup_weights = backup
     dp_obj, fn_skin = _get_skin_function_set(obj)
 
     if vertex_indices is None:
@@ -1274,17 +1361,7 @@ def _restore_weights(obj, backup, vertex_indices=None):
 
     influence_dps = fn_skin.influenceObjects()
     column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
-    backup_columns = [column_by_path[influence] for influence in backup_influences]
-    backup_count = len(backup_influences)
-    weights = []
-
-    for v in vertex_indices:
-        row = [0.0] * len(influence_dps)
-
-        for i, column in enumerate(backup_columns):
-            row[column] = backup_weights[v * backup_count + i]
-
-        weights.extend(row)
+    weights = _backup_rows(backup, column_by_path, len(influence_dps), vertex_indices)
 
     influence_indices = om.MIntArray(range(len(influence_dps)))
 
@@ -2120,6 +2197,529 @@ class SoftSelectCurveDialog(QDialog):
         super().done(result)
 
 
+class LevelsBar(QWidget):
+    """レベル補正のスライダー.
+
+    黒から白へのグラデーションのバーの下に、三角形のつまみを並べる。つまみの値は 0.0 - 1.0。
+    つまみの位置の制約は持たず、ドラッグした値を呼び出し元に渡し、呼び出し元が set_values で位置を決める。
+    """
+
+    def __init__(self, handle_colors, on_drag, parent=None):
+        """コンストラクタ.
+
+        Args:
+            handle_colors (list[str]): 左から順に並ぶつまみの塗りの色
+            on_drag (function): つまみをドラッグしたときに、つまみの番号とマウスの位置の値 (0.0 - 1.0) を受け取る関数
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.handle_colors = handle_colors
+        self.on_drag = on_drag
+        self.values = [0.0] * len(handle_colors)
+
+        # ドラッグしているつまみの番号。ドラッグしていなければ None
+        self.drag_index = None
+
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        self.bar_height = round(12 * scale)
+        self.handle_size = round(10 * scale)
+        self.setFixedHeight(self.bar_height + self.handle_size + 1)
+        self.setMinimumWidth(round(220 * scale))
+
+    def set_values(self, values):
+        """つまみの値を設定して描き直す.
+
+        Args:
+            values (list[float]): つまみの値 (0.0 - 1.0)。handle_colors と同じ数
+        """
+        self.values = list(values)
+        self.update()
+
+    def value_to_x(self, value):
+        """値をウィジェットの x 座標にする. 端のつまみがはみ出さないよう、左右につまみの半分の余白を取る.
+
+        Args:
+            value (float): 値 (0.0 - 1.0)
+
+        Returns:
+            float: x 座標
+        """
+        margin = self.handle_size / 2.0
+
+        return margin + value * (self.width() - margin * 2)
+
+    def x_to_value(self, x):
+        """ウィジェットの x 座標を値にする.
+
+        Args:
+            x (float): x 座標
+
+        Returns:
+            float: 0.0 - 1.0 に収めた値
+        """
+        margin = self.handle_size / 2.0
+        width = self.width() - margin * 2
+
+        if width <= 0:
+
+            return 0.0
+
+        return min(max((x - margin) / width, 0.0), 1.0)
+
+    def mousePressEvent(self, event):
+        """左ボタンを押した位置に最も近いつまみのドラッグを始め、その位置へ動かす.
+
+        Args:
+            event (QMouseEvent): マウスイベント
+        """
+        if event.button() != Qt.LeftButton:
+
+            return
+
+        x = event.pos().x()
+        self.drag_index = min(range(len(self.values)), key=lambda i: abs(self.value_to_x(self.values[i]) - x))
+        self.on_drag(self.drag_index, self.x_to_value(x))
+
+    def mouseMoveEvent(self, event):
+        """ドラッグしているつまみをマウスの位置へ動かす.
+
+        Args:
+            event (QMouseEvent): マウスイベント
+        """
+        if self.drag_index is not None:
+            self.on_drag(self.drag_index, self.x_to_value(event.pos().x()))
+
+    def mouseReleaseEvent(self, event):
+        """ドラッグを終える.
+
+        Args:
+            event (QMouseEvent): マウスイベント
+        """
+        self.drag_index = None
+
+    def paintEvent(self, event):
+        """グラデーションのバーとつまみを描く.
+
+        Args:
+            event (QPaintEvent): ペイントイベント
+        """
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        left = self.value_to_x(0.0)
+        right = self.value_to_x(1.0)
+        gradient = QLinearGradient(left, 0, right, 0)
+        gradient.setColorAt(0.0, QColor(0, 0, 0))
+        gradient.setColorAt(1.0, QColor(255, 255, 255))
+        painter.fillRect(QRectF(left, 0, right - left, self.bar_height), gradient)
+
+        half = self.handle_size / 2.0
+        top = self.bar_height
+        painter.setPen(QPen(QColor(160, 160, 160)))
+
+        for value, color in zip(self.values, self.handle_colors):
+            x = self.value_to_x(value)
+            painter.setBrush(QColor(color))
+            painter.drawPolygon(QPolygonF([QPointF(x, top), QPointF(x - half, top + self.handle_size), QPointF(x + half, top + self.handle_size)]))
+
+
+class LevelsDialog(QDialog):
+    """ウェイトのレベル補正ダイアログ.
+
+    開いたとき (と [再取得] を押したとき) の選択頂点のウェイトを保持し、スライダーを動かすたびに保持したウェイトにレベル補正をかけてメッシュに書き込む。
+    スライダーを動かしている間の書き込みは Undo に記録せず、[確定] で保持したウェイトに戻してから Undo できる形で書き込む。
+    [確定] せずにウィンドウを閉じたときは保持したウェイトに戻す。
+    正規化対象・ロック・編集後にRound はツールウィンドウの設定に従う。
+    """
+
+    def __init__(self, tool, on_closed, parent=None):
+        """コンストラクタ.
+
+        Args:
+            tool (NN_ToolWindow): 正規化対象などの設定を読み、ウェイトを書き込むツールウィンドウ
+            on_closed (function): ダイアログを閉じたときに引数なしで呼ぶ関数
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.tool = tool
+        self.on_closed = on_closed
+
+        # 対象のオブジェクト・頂点と、取得したときのウェイト (_backup_weights の返り値)
+        self.obj = None
+        self.vertex_indices = []
+        self.backup = None
+
+        # レベル補正をかけたウェイトを書き込んでいて、取得したときのウェイトと異なれば True
+        self.is_previewing = False
+
+        # 書き込みを予約していれば True
+        self.is_preview_pending = False
+
+        # [確定] で閉じるときは True
+        self.is_confirmed = False
+
+        # レベル補正をかけるインフルエンスのフルパス。リストの選択を変えても、切り替えを決めるまではこちらを使う
+        self.target_influences = []
+
+        # リストの選択の変更による切り替えを予約していれば True
+        self.is_switch_pending = False
+
+        # 入力の中間のつまみの、黒と白の間での位置 (0.0 - 1.0)。黒や白を動かしてもこの比率を保つ
+        self.mid_ratio = 0.5
+
+        self.setWindowTitle("レベル補正")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        margin = round(10 * scale)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(margin, margin, margin, margin)
+
+        main_row = QHBoxLayout()
+        column.addLayout(main_row, 1)
+
+        levels_column = QVBoxLayout()
+        main_row.addLayout(levels_column, 1)
+
+        self.input_bar = LevelsBar(["#000000", "#808080", "#ffffff"], self.on_input_drag)
+        self.output_bar = LevelsBar(["#000000", "#ffffff"], self.on_output_drag)
+        self.input_labels = [QLabel() for _ in range(3)]
+        self.output_labels = [QLabel() for _ in range(2)]
+
+        for title, bar, labels in (("入力レベル", self.input_bar, self.input_labels), ("出力レベル", self.output_bar, self.output_labels)):
+            levels_column.addWidget(QLabel(title))
+            levels_column.addWidget(bar)
+
+            label_row = QHBoxLayout()
+
+            for i, label in enumerate(labels):
+                if i > 0:
+                    label_row.addStretch()
+
+                label_row.addWidget(label)
+
+            levels_column.addLayout(label_row)
+
+        levels_column.addStretch()
+
+        self.influence_list = QListWidget()
+        self.influence_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.influence_list.setMinimumWidth(round(160 * scale))
+        self.influence_list.itemSelectionChanged.connect(self.schedule_switch)
+        main_row.addWidget(self.influence_list)
+
+        button_row = QHBoxLayout()
+
+        for label, handler in (("再取得", self.on_reacquire), ("確定", self.on_confirm), ("リセット", self.on_reset)):
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.clicked.connect(handler)
+            button_row.addWidget(button)
+
+        column.addLayout(button_row)
+
+        self.reset_sliders()
+
+    def reset_sliders(self):
+        """スライダーを初期値 (ウェイトが変わらない値) に戻す."""
+        self.mid_ratio = 0.5
+        self.input_bar.set_values([0.0, 0.5, 1.0])
+        self.output_bar.set_values([0.0, 1.0])
+        self.update_labels()
+
+    def get_levels(self):
+        """スライダーの位置からレベル補正の値を求める.
+
+        中間のつまみの位置 p (黒と白の間の比率) に入力したウェイトが 0.5 になるよう、ガンマは p ^ (1 / ガンマ) = 0.5 から求める。
+
+        Returns:
+            tuple[float, float, float, float, float]: DEFAULT_LEVELS と同じ並びの (入力の黒, ガンマ, 入力の白, 出力の黒, 出力の白)
+        """
+        in_black, _, in_white = self.input_bar.values
+        out_black, out_white = self.output_bar.values
+
+        # 中央ちょうどなら誤差なく 1.0 にして、初期値と比べられるようにする
+        gamma = 1.0 if self.mid_ratio == 0.5 else math.log(self.mid_ratio) / math.log(0.5)
+
+        return (in_black, gamma, in_white, out_black, out_white)
+
+    def update_labels(self):
+        """スライダーの下にレベル補正の値を表示する."""
+        in_black, gamma, in_white, out_black, out_white = self.get_levels()
+
+        for label, text in zip(self.input_labels + self.output_labels, ("%.3f" % in_black, "%.2f" % gamma, "%.3f" % in_white, "%.3f" % out_black, "%.3f" % out_white)):
+            label.setText(text)
+
+    def on_input_drag(self, index, value):
+        """入力レベルのつまみを動かす.
+
+        黒と白は LEVELS_MIN_RANGE より近づけない。黒や白を動かしたら、中間は黒と白の間での比率を保って動く。
+        中間は LEVELS_MIN_GAMMA - LEVELS_MAX_GAMMA のガンマになる範囲だけ動く。
+
+        Args:
+            index (int): つまみの番号。0 が黒、1 が中間、2 が白
+            value (float): マウスの位置の値 (0.0 - 1.0)
+        """
+        in_black, _, in_white = self.input_bar.values
+
+        if index == 0:
+            in_black = min(value, in_white - LEVELS_MIN_RANGE)
+        elif index == 2:
+            in_white = max(value, in_black + LEVELS_MIN_RANGE)
+        else:
+            ratio = (value - in_black) / (in_white - in_black)
+            self.mid_ratio = min(max(ratio, 0.5 ** LEVELS_MAX_GAMMA), 0.5 ** LEVELS_MIN_GAMMA)
+
+        self.input_bar.set_values([in_black, in_black + (in_white - in_black) * self.mid_ratio, in_white])
+        self.update_labels()
+        self.schedule_preview()
+
+    def on_output_drag(self, index, value):
+        """出力レベルのつまみを動かす. 黒と白は入れ替わってもよい (ウェイトが反転する).
+
+        Args:
+            index (int): つまみの番号。0 が黒、1 が白
+            value (float): マウスの位置の値 (0.0 - 1.0)
+        """
+        values = list(self.output_bar.values)
+        values[index] = value
+        self.output_bar.set_values(values)
+        self.update_labels()
+        self.schedule_preview()
+
+    def get_target_influences(self):
+        """リストで選択しているインフルエンスを取得する.
+
+        Returns:
+            list[str]: インフルエンスのフルパス
+        """
+        return [item.data(Qt.UserRole) for item in self.influence_list.selectedItems()]
+
+    def acquire(self, selected_influences):
+        """選択頂点とそのウェイトを取得し直して保持する. スライダーは初期値に戻す.
+
+        オブジェクトだけを選択していれば全頂点を対象にする。
+        リストには対象の頂点に 0 より大きいウェイトを持つインフルエンスを並べ、selected_influences にあるものを選択する。
+
+        Args:
+            selected_influences (list[str]): リストで選択するインフルエンスのフルパス
+
+        Returns:
+            bool: 取得できれば True。skinCluster を持つメッシュを選択していなければ警告を出して False を返し、保持している内容は変えない
+        """
+        obj, vertex_indices = get_selected_object_and_vertices()
+
+        if obj is None or not is_skinned_mesh(obj):
+            cmds.warning("skinCluster を持つメッシュが選択されていません")
+
+            return False
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
+            cmds.warning("頂点が選択されていません")
+
+            return False
+
+        self.obj = obj
+        self.vertex_indices = sorted(set(vertex_indices))
+        self.backup = _backup_weights(obj)
+        self.is_previewing = False
+        self.is_preview_pending = False
+        self.is_switch_pending = False
+        self.reset_sliders()
+
+        backup_influences, backup_weights = self.backup
+        count = len(backup_influences)
+        weighted = [path for i, path in enumerate(backup_influences) if any(backup_weights[v * count + i] > 0.0 for v in self.vertex_indices)]
+        names = sorted(((cmds.ls(path)[0], path) for path in weighted), key=lambda x: x[0].lower())
+
+        # 選択の変更で切り替えを予約しないようにする
+        self.influence_list.blockSignals(True)
+        self.influence_list.clear()
+
+        for name, path in names:
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, path)
+            self.influence_list.addItem(item)
+
+        self.influence_list.blockSignals(False)
+        self.select_list_influences(selected_influences)
+        self.target_influences = self.get_target_influences()
+
+        return True
+
+    def select_list_influences(self, influences):
+        """リストの選択を指定したインフルエンスに置き換える. 選択の変更で切り替えは予約しない.
+
+        Args:
+            influences (list[str]): 選択するインフルエンスのフルパス
+        """
+        self.influence_list.blockSignals(True)
+
+        for i in range(self.influence_list.count()):
+            item = self.influence_list.item(i)
+            item.setSelected(item.data(Qt.UserRole) in influences)
+
+        self.influence_list.blockSignals(False)
+
+    def schedule_switch(self, *args):
+        """リストの選択を変えたら、マウスのボタンを離してからインフルエンスを切り替えるよう予約する.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.is_switch_pending:
+
+            return
+
+        self.is_switch_pending = True
+        QTimer.singleShot(0, self.switch_influences)
+
+    def switch_influences(self):
+        """レベル補正をかけるインフルエンスをリストの選択に切り替える.
+
+        書き込んだレベル補正があれば、確定・リセット・キャンセルを尋ねる。
+        確定ならレベル補正を Undo できる形で書き込み、その結果を保持し直してから切り替える。
+        リセットならレベル補正を破棄して保持したウェイトに戻してから切り替える。どちらもスライダーは初期値に戻す。
+        キャンセルならリストの選択を元に戻し、切り替えない。スライダーもそのまま。
+        """
+        # 予約した後で閉じたか再取得した
+        if not self.is_switch_pending:
+
+            return
+
+        # ドラッグで範囲選択している途中にダイアログを出さないよう、離すまで待つ
+        if QApplication.mouseButtons() != Qt.NoButton:
+            QTimer.singleShot(50, self.switch_influences)
+
+            return
+
+        self.is_switch_pending = False
+        influences = self.get_target_influences()
+
+        if set(influences) == set(self.target_influences):
+
+            return
+
+        if self.is_previewing and self.obj is not None and cmds.objExists(self.obj):
+            names = ", ".join(cmds.ls(self.target_influences) or self.target_influences)
+            answer = cmds.confirmDialog(title="レベル補正", message="%s の編集を確定しますか?" % names, button=["確定", "リセット", "キャンセル"], defaultButton="確定", cancelButton="キャンセル", dismissString="キャンセル")
+
+            if answer == "キャンセル":
+                self.select_list_influences(self.target_influences)
+
+                return
+
+            self.is_preview_pending = False
+
+            if answer == "確定":
+                self.tool.commit_levels(self.obj, self.vertex_indices, self.target_influences, self.get_levels(), self.backup)
+                self.backup = _backup_weights(self.obj)
+            else:
+                with _without_undo():
+                    _restore_weights(self.obj, self.backup, self.vertex_indices)
+
+            self.is_previewing = False
+            self.reset_sliders()
+
+        self.target_influences = influences
+        self.schedule_preview()
+
+    def schedule_preview(self, *args):
+        """レベル補正をかけたウェイトの書き込みを予約する. ドラッグ中に何度呼ばれても 1 回にまとめる.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.is_preview_pending:
+
+            return
+
+        self.is_preview_pending = True
+        QTimer.singleShot(0, self.apply_preview)
+
+    def apply_preview(self):
+        """保持したウェイトにレベル補正をかけて書き込む. Undo には記録しない.
+
+        スライダーが初期値か、インフルエンスを選択していなければ、保持したウェイトに戻す。
+        """
+        # 予約した後で確定・キャンセル・再取得した
+        if not self.is_preview_pending:
+
+            return
+
+        self.is_preview_pending = False
+
+        if self.obj is None or not cmds.objExists(self.obj):
+
+            return
+
+        levels = self.get_levels()
+        influences = self.target_influences
+
+        with _without_undo():
+            if levels == DEFAULT_LEVELS or not influences:
+                if self.is_previewing:
+                    _restore_weights(self.obj, self.backup, self.vertex_indices)
+
+                self.is_previewing = False
+            else:
+                self.tool.apply_levels(self.obj, self.vertex_indices, influences, levels, self.backup, False)
+                self.is_previewing = True
+
+    def on_reacquire(self, *args):
+        """現在の選択頂点とウェイトを取得し直す. スライダーは初期値に戻し、リストの選択は同じインフルエンスがあれば残す.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.acquire(self.target_influences)
+
+    def on_reset(self, *args):
+        """スライダーを初期値に戻す. ウェイトも保持したウェイトに戻る.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.reset_sliders()
+        self.schedule_preview()
+
+    def on_confirm(self, *args):
+        """レベル補正を Undo できる形で書き込んで閉じる.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.is_preview_pending = False
+
+        if self.obj is not None and cmds.objExists(self.obj) and self.is_previewing:
+            self.tool.commit_levels(self.obj, self.vertex_indices, self.target_influences, self.get_levels(), self.backup)
+
+        self.is_previewing = False
+        self.is_confirmed = True
+        self.accept()
+
+    def done(self, result):
+        """閉じるときに、確定していなければ保持したウェイトに戻す.
+
+        Args:
+            result (int): ダイアログの結果
+        """
+        self.is_preview_pending = False
+        self.is_switch_pending = False
+
+        if not self.is_confirmed and self.is_previewing and self.obj is not None and cmds.objExists(self.obj):
+            with _without_undo():
+                _restore_weights(self.obj, self.backup, self.vertex_indices)
+
+        self.is_previewing = False
+        self.on_closed()
+        super().done(result)
+
+
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     """ここにツールの説明."""
 
@@ -2176,6 +2776,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 開いているソフト選択のカーブ設定ダイアログ。開いていなければ None
         self.curve_dialog = None
+
+        # 開いているレベル補正ダイアログ。開いていなければ None
+        self.levels_dialog = None
 
         # 設定を UI に反映している間は変更による保存をしない
         self.is_applying_settings = False
@@ -2661,6 +3264,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.rb_normalize_child.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_specified.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_none.clicked.connect(self.on_normalize_mode_changed)
+
+        column.addWidget(self.create_separator())
+
+        levels_button = QPushButton("レベル補正")
+        levels_button.clicked.connect(lambda *args: self.open_levels_dialog([]))
+        column.addWidget(levels_button)
 
         column.addWidget(self.create_separator())
 
@@ -3289,7 +3898,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
 
         limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
+        self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint)
+        self.update_table()
 
+    def warn_edit_result(self, limited, undistributed, normalize_mode, normalize_joint):
+        """edit_weights で編集しきれなかった頂点があれば警告を出す.
+
+        Args:
+            limited (bool): やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True
+            undistributed (bool): 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True
+            normalize_mode (str): 編集したときの正規化対象
+            normalize_joint (str): 編集したときの正規化対象の指定のジョイント名
+        """
         if limited:
             partner_label = {NORMALIZE_PARENT: "親", NORMALIZE_CHILD: "子", NORMALIZE_SPECIFIED: normalize_joint}[normalize_mode]
             cmds.warning("%sのウェイトが0のためこれ以上増やせません。" % partner_label)
@@ -3297,6 +3917,72 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         if undistributed:
             cmds.warning("子のウェイトがすべて0の頂点は、配分先が決まらないため減らせません。")
 
+    def open_levels_dialog(self, influences):
+        """現在の選択頂点を対象にしたレベル補正ダイアログを開く.
+
+        既に開いていれば、確定せずに閉じてから開き直す。skinCluster を持つメッシュを選択していなければ開かない。
+
+        Args:
+            influences (list[str]): ダイアログのリストで選択しておくインフルエンス名
+        """
+        if self.levels_dialog is not None:
+            self.levels_dialog.reject()
+
+        dialog = LevelsDialog(self, self.on_levels_dialog_closed, self)
+
+        if not dialog.acquire(cmds.ls(influences, long=True) if influences else []):
+            dialog.deleteLater()
+
+            return
+
+        self.levels_dialog = dialog
+        dialog.show()
+
+    def on_levels_dialog_closed(self):
+        """レベル補正ダイアログを閉じたら、ダイアログを手放して表を更新する."""
+        self.levels_dialog = None
+        self.update_table()
+
+    def apply_levels(self, obj, vertex_indices, influences, levels, base_weights, undoable):
+        """保持しておいたウェイトにレベル補正をかけて書き込む. 正規化対象・ロック・編集後にRound は UI に従う.
+
+        Args:
+            obj (str): skinCluster を持つメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス
+            influences (list[str]): レベル補正をかけるインフルエンスのフルパス
+            levels (tuple[float, float, float, float, float]): DEFAULT_LEVELS と同じ並びのレベル補正の値
+            base_weights (tuple[list[str], om.MDoubleArray]): レベル補正をかける前のウェイト。_backup_weights の返り値
+            undoable (bool): False なら Undo できない書き込みにする
+
+        Returns:
+            tuple[bool, bool]: edit_weights の返り値
+        """
+        self.disable_normalization_if_needed(obj)
+        normalize_mode = self.get_normalize_mode()
+        normalize_joint = self.le_normalize_joint.text().strip()
+        round_weights = self.cb_round_after_edit.isChecked()
+
+        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable)
+
+    @deco.undo_chunk
+    def commit_levels(self, obj, vertex_indices, influences, levels, base_weights):
+        """レベル補正を Undo できる形で書き込む.
+
+        スライダー操作中に Undo に記録せず書き込んだウェイトを、保持しておいたウェイトに記録せず戻してから書き込むので、
+        Undo すると保持しておいたウェイトに戻る。
+
+        Args:
+            obj (str): skinCluster を持つメッシュのトランスフォーム
+            vertex_indices (list[int]): 対象の頂点のインデックス
+            influences (list[str]): レベル補正をかけるインフルエンスのフルパス
+            levels (tuple[float, float, float, float, float]): DEFAULT_LEVELS と同じ並びのレベル補正の値
+            base_weights (tuple[list[str], om.MDoubleArray]): レベル補正をかける前のウェイト。_backup_weights の返り値
+        """
+        with _without_undo():
+            _restore_weights(obj, base_weights, vertex_indices)
+
+        limited, undistributed = self.apply_levels(obj, vertex_indices, influences, levels, base_weights, True)
+        self.warn_edit_result(limited, undistributed, self.get_normalize_mode(), self.le_normalize_joint.text().strip())
         self.update_table()
 
     def on_soft_select_curve(self, *args):
@@ -3562,10 +4248,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         replace_action = menu.addAction("インフルエンスの置換")
         replace_action.triggered.connect(self.on_replace_influences)
+        levels_action = menu.addAction("レベル補正")
+        levels_action.triggered.connect(self.on_levels_from_table)
 
         # 表示しているオブジェクトのウェイトや頂点を扱う項目は、オブジェクトが無ければ実行できない
         if self.table_object is None:
-            for action in (select_vertices_action, zero_unselected_action, lock_unselected_action, replace_action):
+            for action in (select_vertices_action, zero_unselected_action, lock_unselected_action, replace_action, levels_action):
                 action.setEnabled(False)
 
         # 指定できるのは 1 つなので、選択ではなく右クリックした行のジョイントを対象にする
@@ -3739,17 +4427,53 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
+        self.select_object_vertices(self.table_object, vertex_indices)
+
+    def select_object_vertices(self, obj, vertex_indices):
+        """メッシュをハイライトして頂点選択モードにし、指定した頂点を置き換え選択する.
+
+        Args:
+            obj (str): メッシュのトランスフォーム
+            vertex_indices (list[int]): 選択する頂点のインデックス
+        """
         # 手動でメッシュを選択してコンポーネントモードに入るのと同じく、オブジェクトモードでメッシュだけを選択してから切り替える
         cmds.selectMode(object=True)
-        cmds.select(self.table_object, replace=True)
+        cmds.select(obj, replace=True)
         cmds.selectMode(component=True)
-        cmds.hilite(self.table_object, replace=True)
+        cmds.hilite(obj, replace=True)
         cmds.selectType(allComponents=False)
         cmds.selectType(vertex=True)
 
         # モードの切り替えで復元される頂点選択が残らないよう、切り替え後に解除してから選択する
         cmds.select(clear=True)
-        cmds.select(["%s.vtx[%d]" % (self.table_object, v) for v in vertex_indices], add=True)
+        cmds.select(["%s.vtx[%d]" % (obj, v) for v in vertex_indices], add=True)
+
+    def on_levels_from_table(self, *args):
+        """スプレッドシートで選択しているインフルエンスの影響頂点を選択し、そのインフルエンスを選択した状態でレベル補正ダイアログを開く.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        influences = [influence for influence in self.get_selected_influences() if influence not in self.unbound_influences]
+
+        if not influences:
+
+            return
+
+        if self.table_object is None or not is_skinned_mesh(self.table_object):
+            cmds.warning("skinCluster を持つメッシュが表示されていません")
+
+            return
+
+        vertex_indices = get_influenced_vertices(self.table_object, influences)
+
+        if not vertex_indices:
+            cmds.warning("ウェイトを持つ頂点がありません")
+
+            return
+
+        self.select_object_vertices(self.table_object, vertex_indices)
+        self.open_levels_dialog(influences)
 
     @deco.undo_chunk
     def on_zero_unselected_vertices(self, *args):
