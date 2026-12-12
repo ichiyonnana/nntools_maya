@@ -13,14 +13,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
     from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
-    from PySide6.QtGui import QIntValidator, QColor, QPen, QPainter
+    from PySide6.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
     from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
-    from PySide2.QtGui import QIntValidator, QColor, QPen, QPainter
+    from PySide2.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -1088,15 +1088,17 @@ def _backup_weights(obj):
     return influences, weights
 
 
-def _restore_weights(obj, backup, vertex_indices=None):
+def _restore_weights(obj, backup, vertex_indices=None, ratio=1.0):
     """_backup_weights で取得したウェイトを正規化せずに書き戻す
 
     取得した後で追加されたインフルエンスのウェイトは 0 にする。
+    ratio が 1.0 未満なら、取得したウェイトと現在のウェイトを ratio : (1.0 - ratio) で混ぜたものを書き戻す。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
         vertex_indices (list[int], optional): 書き戻す頂点のインデックス。省略時は全頂点. Defaults to None.
+        ratio (float, optional): 取得したウェイトを書き戻す比率. Defaults to 1.0.
     """
     backup_influences, backup_weights = backup
     dp_obj, fn_skin = _get_skin_function_set(obj)
@@ -1119,13 +1121,19 @@ def _restore_weights(obj, backup, vertex_indices=None):
     column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
     backup_columns = [column_by_path[influence] for influence in backup_influences]
     backup_count = len(backup_influences)
+    influence_count = len(influence_dps)
+    current_weights = fn_skin.getWeights(dp_obj, vtx_comp)[0] if ratio < 1.0 else None
     weights = []
 
-    for v in vertex_indices:
-        row = [0.0] * len(influence_dps)
+    for row_index, v in enumerate(vertex_indices):
+        row = [0.0] * influence_count
 
         for i, column in enumerate(backup_columns):
             row[column] = backup_weights[v * backup_count + i]
+
+        if current_weights is not None:
+            offset = row_index * influence_count
+            row = [ratio * weight + (1.0 - ratio) * current_weights[offset + column] for column, weight in enumerate(row)]
 
         weights.extend(row)
 
@@ -1166,7 +1174,7 @@ def _snapshot_weights(obj, skincluster):
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
-def transfer_weight(source, targets, vertex_indices_by_target=None):
+def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=1.0):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
     deformerWeights はオブジェクト空間の位置で対応付けるため、ソースとターゲットをそれぞれルート直下に複製してフリーズし、
@@ -1177,12 +1185,14 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
     ターゲットにだけあるインフルエンスのウェイトは 0 にする。
     バインド済みのターゲットで転送する頂点を指定していれば、それ以外の頂点は転送前のウェイトに戻す。
     未バインドのターゲットは、頂点の指定によらず全頂点に転送する。
+    バインド済みのターゲットでは、転送する頂点のウェイトを 転送したウェイト : 転送前のウェイト = apply_ratio : (1.0 - apply_ratio) で混ぜる。
 
     Args:
         source (str): ウェイトの転送元。skinCluster を持つこと
         targets (list[str]): ウェイトの転送先
         vertex_indices_by_target (dict[str, list[int]], optional): ターゲットごとの転送する頂点のインデックス。
             含まれないターゲットと値が None のターゲットは全頂点. Defaults to None.
+        apply_ratio (float, optional): バインド済みのターゲットで転送したウェイトを適用する比率. Defaults to 1.0.
     """
     source_skincluster = _get_skincluster(source)
 
@@ -1254,6 +1264,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                 cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
 
                 vertex_indices = (vertex_indices_by_target or {}).get(target)
+
+                if apply_ratio < 1.0 and not is_new_bind:
+                    _restore_weights(target, backup, vertex_indices, 1.0 - apply_ratio)
 
                 if vertex_indices is not None and not is_new_bind:
                     # インポートは全頂点に入るので、転送しない頂点を転送前のウェイトに戻す
@@ -1887,6 +1900,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             button.clicked.connect(handler)
             row.addWidget(button)
 
+        self.le_apply_ratio = QLineEdit("1.0")
+        validator = QDoubleValidator(0.0, 1.0, 3, self)
+        validator.setNotation(QDoubleValidator.StandardNotation)
+        self.le_apply_ratio.setValidator(validator)
+        self.le_apply_ratio.setFixedWidth(self.le_apply_ratio.fontMetrics().horizontalAdvance("0.000") + round(12 * scale))
+        self.slider_apply_ratio = QSlider(Qt.Horizontal)
+        self.slider_apply_ratio.setRange(0, 100)
+        self.slider_apply_ratio.setValue(100)
+        self.le_apply_ratio.textEdited.connect(self.on_apply_ratio_edited)
+        self.slider_apply_ratio.valueChanged.connect(self.on_apply_ratio_slider_changed)
+
+        apply_ratio_row = QHBoxLayout()
+        apply_ratio_row.setSpacing(spacing)
+        apply_ratio_row.addWidget(QLabel("適用率"))
+        apply_ratio_row.addWidget(self.le_apply_ratio)
+        apply_ratio_row.addWidget(self.slider_apply_ratio, 1)
+        column.addLayout(apply_ratio_row)
+
         column.addWidget(self.create_separator())
 
         self.rb_sort_by_weight = QRadioButton("ウェイト順")
@@ -2146,6 +2177,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
         settings["normalize_joint"] = ""
+        settings["apply_ratio"] = "1.0"
 
         return settings
 
@@ -2171,6 +2203,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
+
+            if "apply_ratio" in settings:
+                self.le_apply_ratio.setText(str(settings["apply_ratio"]))
+                self.on_apply_ratio_edited(self.le_apply_ratio.text())
 
         finally:
             self.is_applying_settings = False
@@ -2209,6 +2245,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         settings["display_digits"] = self.le_display_digits.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
+        settings["apply_ratio"] = self.le_apply_ratio.text()
 
         try:
             os.makedirs(os.path.dirname(settings_path), exist_ok=True)
@@ -2230,6 +2267,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.le_display_digits.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
+        self.le_apply_ratio.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
         """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックと、スプレッドシートの列幅も戻す.
@@ -3276,7 +3314,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        transfer_weight(source, [obj for obj, _ in selections], dict(selections))
+        transfer_weight(source, [obj for obj, _ in selections], dict(selections), self.get_apply_ratio())
 
     @deco.undo_chunk
     def on_transfer(self, *args):
@@ -3288,7 +3326,47 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        transfer_weight(selections[0], selections[1:])
+        transfer_weight(selections[0], selections[1:], apply_ratio=self.get_apply_ratio())
+
+    def on_apply_ratio_edited(self, text):
+        """適用率のエディットボックスを書き換えたら、スライダーを同じ値にする.
+
+        Args:
+            text (str): 書き換えた後のエディットボックスの文字列
+        """
+        try:
+            value = float(text)
+
+        except ValueError:
+
+            return
+
+        self.slider_apply_ratio.blockSignals(True)
+        self.slider_apply_ratio.setValue(round(min(max(value, 0.0), 1.0) * 100))
+        self.slider_apply_ratio.blockSignals(False)
+
+    def on_apply_ratio_slider_changed(self, value):
+        """適用率のスライダーを動かしたら、エディットボックスを同じ値にする.
+
+        Args:
+            value (int): スライダーの値。適用率の 100 倍
+        """
+        self.le_apply_ratio.setText("%.2f" % (value / 100.0))
+
+    def get_apply_ratio(self):
+        """Paste / Transfer の適用率を取得する.
+
+        Returns:
+            float: エディットボックスの値を [0.0, 1.0] に収めたもの。数値でなければスライダーの値
+        """
+        try:
+            value = float(self.le_apply_ratio.text())
+
+        except ValueError:
+
+            return self.slider_apply_ratio.value() / 100.0
+
+        return min(max(value, 0.0), 1.0)
 
 
 def maya_main_window():
