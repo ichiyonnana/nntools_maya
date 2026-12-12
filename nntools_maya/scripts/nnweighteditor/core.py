@@ -2323,8 +2323,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_relative_table_context_menu(self, table, pos):
         """親・子の表のセルのコンテキストメニューを表示する.
 
-        バインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
-        バインド済みなら、スプレッドシートとシーンで選択する項目を表示し、ウェイトが 0 なら微細なウェイト値を付与する項目も加える。
+        表示しているオブジェクトにバインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        それ以外なら、スプレッドシートとシーンで選択する項目と正規化対象に指定する項目を表示する。
+        表示しているオブジェクトにバインド済みでウェイトが 0 なら、微細なウェイト値を付与する項目も加える。
 
         Args:
             table (QTableWidget): 右クリックした表
@@ -2332,7 +2333,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """
         item = table.itemAt(pos)
 
-        if item is None or self.table_object is None:
+        if item is None:
 
             return
 
@@ -2341,7 +2342,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
 
-        if name not in self.average_weight_by_name:
+        if self.table_object is not None and name not in self.average_weight_by_name:
             add_influence_action = menu.addAction("インフルエンスを追加")
             add_influence_action.triggered.connect(lambda *args: self.add_relative_influence(path))
 
@@ -2350,8 +2351,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             select_influence_action.triggered.connect(lambda *args: self.select_table_influence(name))
             select_joint_action = menu.addAction("シーンで選択")
             select_joint_action.triggered.connect(lambda *args: self.select_scene_joint(path))
+            specify_action = menu.addAction("正規化対象に指定")
+            specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(name))
 
-            if self.average_weight_by_name[name] == 0.0:
+            if self.table_object is not None and self.average_weight_by_name[name] == 0.0:
                 tiny_weight_action = menu.addAction("微細なウェイト値を付与")
                 tiny_weight_action.triggered.connect(lambda *args: self.set_tiny_weight(name))
 
@@ -2930,6 +2933,11 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         replace_action = menu.addAction("インフルエンスの置換")
         replace_action.triggered.connect(self.on_replace_influences)
+
+        # 表示しているオブジェクトのウェイトや頂点を扱う項目は、オブジェクトが無ければ実行できない
+        if self.table_object is None:
+            for action in (select_vertices_action, zero_unselected_action, lock_unselected_action, replace_action):
+                action.setEnabled(False)
 
         # 指定できるのは 1 つなので、選択ではなく右クリックした行のジョイントを対象にする
         if clicked_influence_item and _find_joints(clicked_influence_item.text()):
