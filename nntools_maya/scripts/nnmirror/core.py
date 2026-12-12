@@ -203,9 +203,9 @@ def export_weight(objects=None, specified_name=None):
 
         # エクスポート
         if nu.is_format_option_supported():
-            cmd = 'deformerWeights -export -vc -deformer "%(skincluster)s" -format "XML" -path "%(dir)s" "%(filename)s.xml"' % locals()
+            cmd = 'deformerWeights -export -vc -weightPrecision 5 -weightTolerance 0.0000001 -deformer "%(skincluster)s" -format "XML" -path "%(dir)s" "%(filename)s.xml"' % locals()
         else:
-            cmd = 'deformerWeights -export -vc -deformer %(skincluster)s -path "%(dir)s" "%(filename)s.xml"' % locals()
+            cmd = 'deformerWeights -export -vc -weightPrecision 5 -weightTolerance 0.0000001 -deformer %(skincluster)s -path "%(dir)s" "%(filename)s.xml"' % locals()
 
         try:
             mel.eval(cmd)
@@ -1255,6 +1255,56 @@ def combine_skined_mesh(objects=None):
         cmds.setAttr(skincluster + ".normalizeWeights", 1)
 
 
+def _copy_skin_weights_to_duplicate(source, duplicate):
+    """source をバインドしているインフルエンスで複製をバインドし、source のウェイトを頂点番号の対応で API で写す
+
+    Args:
+        source (str): skinCluster を持つメッシュ
+        duplicate (str): source を複製した、skinCluster を持たないメッシュ。頂点の並びが source と同じであること
+    """
+    skincluster = cmds.ls(cmds.listHistory(source), type="skinCluster")[0]
+    influences = cmds.skinCluster(skincluster, q=True, influence=True)
+    max_influence = cmds.skinCluster(skincluster, q=True, maximumInfluences=True)
+
+    # バインドするとインフルエンスが選択されるので、選択を戻す
+    selections = cmds.ls(selection=True)
+    duplicate_skincluster = cmds.skinCluster(*influences, duplicate, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
+
+    if selections:
+        cmds.select(selections, replace=True)
+
+    else:
+        cmds.select(clear=True)
+
+    slist = om.MSelectionList()
+    slist.add(source)
+    slist.add(skincluster)
+    slist.add(duplicate)
+    slist.add(duplicate_skincluster)
+    dp_source = slist.getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+    dp_duplicate = slist.getDagPath(2)
+    fn_duplicate_skin = oma.MFnSkinCluster(slist.getDependNode(3))
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.setCompleteData(om.MFnMesh(dp_source).numVertices)
+    weights, _ = fn_skin.getWeights(dp_source, vtx_comp)
+
+    # 同じジョイントでバインドしているので、フルパスで列を対応付ける
+    index_by_path = {dp.fullPathName(): i for i, dp in enumerate(fn_duplicate_skin.influenceObjects())}
+    influence_indices = om.MIntArray([index_by_path[dp.fullPathName()] for dp in fn_skin.influenceObjects()])
+
+    # 元のウェイトがそのまま入るよう書き込む間だけ正規化を止める。setWeights は Undo できないので snapshotState で保存する
+    normalize_weights = cmds.getAttr(duplicate_skincluster + ".normalizeWeights")
+    cmds.setAttr(duplicate_skincluster + ".normalizeWeights", 0)
+
+    with ss.snapshot_state(targets=[duplicate], weight=True):
+        fn_duplicate_skin.setWeights(dp_duplicate, vtx_comp, influence_indices, weights, normalize=False)
+
+    cmds.setAttr(duplicate_skincluster + ".normalizeWeights", normalize_weights)
+
+
 def duplicate_object():
     """選択オブジェクトを複製する。スキンバインド済みの場合はウェイトも複製する。
 
@@ -1289,9 +1339,7 @@ def duplicate_object():
 
             # skined ならウェイト複製
             if nu.is_skined(object):
-                weight_name = "duplicated_obj_weight"
-                export_weight([object], specified_name=weight_name)
-                import_weight([object2], method=BM_INDEX, specified_name=weight_name)
+                _copy_skin_weights_to_duplicate(object, object2)
 
 
 def duplicate_faces(extract=False):
@@ -1323,9 +1371,7 @@ def duplicate_faces(extract=False):
 
         # skined ならウェイト複製
         if nu.is_skined(shape):
-            weight_name = "duplicated_obj_weight"
-            export_weight([shape], specified_name=weight_name)
-            import_weight([shape2], method=BM_INDEX, specified_name=weight_name)
+            _copy_skin_weights_to_duplicate(shape, shape2)
 
         # 選択コンポーネント以外削除
         num_faces = cmds.polyEvaluate(shape2, face=True)

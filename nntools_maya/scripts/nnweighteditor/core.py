@@ -1,6 +1,7 @@
 """ツールの概要."""
 import decimal
 import json
+import math
 import os
 import re
 import shutil
@@ -13,14 +14,14 @@ import maya.OpenMayaUI as omui
 
 if int(cmds.about(version=True)) >= 2025:
     from shiboken6 import wrapInstance
-    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
-    from PySide6.QtGui import QIntValidator, QColor, QPen, QPainter
+    from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
+    from PySide6.QtCore import Qt, QSettings, QTimer, QEvent, QRectF, QPointF
+    from PySide6.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath
 else:
     from shiboken2 import wrapInstance
-    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox
-    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF
-    from PySide2.QtGui import QIntValidator, QColor, QPen, QPainter
+    from PySide2.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QRadioButton, QButtonGroup, QMenu, QLabel, QApplication, QFrame, QLineEdit, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QDialog, QPlainTextEdit, QMessageBox, QSlider
+    from PySide2.QtCore import Qt, QSettings, QTimer, QEvent, QRectF, QPointF
+    from PySide2.QtGui import QIntValidator, QDoubleValidator, QColor, QPen, QPainter, QPainterPath
 
 from maya.app.general.mayaMixin import MayaQWidgetBaseMixin
 
@@ -67,6 +68,18 @@ JOINT_PATH_ROLE = Qt.UserRole + 3
 
 # 頂点間のウェイトの差がこの値以下なら一致しているとみなす
 UNIFORM_TOLERANCE = 0.0000001
+
+# ソフト選択のカーブのプリセットで、曲線部分を折れ線にするときの分割数
+CURVE_SEGMENTS = 16
+
+# ソフト選択のカーブ設定ダイアログのスライダーの初期値。角丸のサイズ、1 側・0 側のイーズ範囲 (0.0 - 1.0)
+DEFAULT_CURVE_SLIDER_VALUES = {"round_size": 0.5, "ease_one": 0.5, "ease_zero": 0.5}
+
+# softSelect -softSelectFalloff の値
+SOFT_SELECT_VOLUME = 0
+SOFT_SELECT_SURFACE = 1
+SOFT_SELECT_GLOBAL = 2
+SOFT_SELECT_OBJECT = 3
 
 
 def _get_skincluster(obj):
@@ -156,6 +169,161 @@ def get_selected_objects_and_vertices():
         result.append((obj, sorted(set(int(re.search(r"\[(\d+)\]$", vertex).group(1)) for vertex in vertices))))
 
     return result
+
+
+def get_soft_selection_weights():
+    """ソフト選択で選択されている頂点ごとの影響度を取得する
+
+    シンメトリで選択されている頂点も含める。両方にある頂点は大きい方の影響度を使う。
+
+    Returns:
+        dict[str, dict[int, float]]: オブジェクトのロングネームをキー、頂点インデックスと影響度 (0.0 - 1.0) の辞書を値とする辞書。
+            ソフト選択が無効なら空
+    """
+    if not cmds.softSelect(q=True, softSelectEnabled=True):
+
+        return {}
+
+    rich_selection = om.MGlobal.getRichSelection()
+    result = {}
+
+    for slist in (rich_selection.getSelection(), rich_selection.getSymmetry()):
+        for i in range(slist.length()):
+            if not slist.getDependNode(i).hasFn(om.MFn.kDagNode):
+                continue
+
+            dp, comp = slist.getComponent(i)
+
+            if comp.isNull() or comp.apiType() != om.MFn.kMeshVertComponent:
+                continue
+
+            fn_comp = om.MFnSingleIndexedComponent(comp)
+            weights_by_vertex = result.setdefault(_to_transform(dp.fullPathName()), {})
+
+            for j, vertex_index in enumerate(fn_comp.getElements()):
+                weight = fn_comp.weight(j).influence if fn_comp.hasWeights else 1.0
+                weights_by_vertex[vertex_index] = max(weight, weights_by_vertex.get(vertex_index, 0.0))
+
+    return result
+
+
+def _merge_soft_selection(vertex_indices, soft_weights):
+    """選択頂点にソフト選択の頂点を加え、頂点ごとの影響度を求める
+
+    Args:
+        vertex_indices (list[int]): 選択頂点のインデックス
+        soft_weights (dict[int, float]): ソフト選択の頂点インデックスと影響度。無ければ空
+
+    Returns:
+        tuple[list[int], list[float]]: (昇順に並べた頂点のインデックス, 頂点ごとの影響度)。ソフト選択に無い選択頂点の影響度は 1.0
+    """
+    merged = sorted(set(vertex_indices) | {i for i, weight in soft_weights.items() if weight > 0.0})
+
+    return merged, [soft_weights.get(i, 1.0) for i in merged]
+
+
+def _curve_string(points):
+    """ソフト選択のカーブの点を softSelect -softSelectCurve の文字列にする. 点の間は線形補間する
+
+    Args:
+        points (list[tuple[float, float]]): (位置, 値) のリスト。位置 0.0 が選択の中心、1.0 がソフト選択の範囲の端
+
+    Returns:
+        str: "値,位置,補間" を並べた文字列
+    """
+    return ",".join("%.6g,%.6g,1" % (value, position) for position, value in points)
+
+
+def linear_curve():
+    """中心の 1.0 から端の 0.0 まで直線で下がるカーブを作る
+
+    Returns:
+        str: softSelect -softSelectCurve の文字列
+    """
+    return _curve_string([(0.0, 1.0), (1.0, 0.0)])
+
+
+def sine_curve():
+    """中心の 1.0 から端の 0.0 までサインカーブ (コサインの半周期) で下がるカーブを作る
+
+    Returns:
+        str: softSelect -softSelectCurve の文字列
+    """
+    positions = [i / CURVE_SEGMENTS for i in range(CURVE_SEGMENTS + 1)]
+
+    return _curve_string([(p, 0.5 + 0.5 * math.cos(math.pi * p)) for p in positions])
+
+
+def round_curve(size):
+    """1.0 の平らな部分から端で 0.0 に落ちる箱型の、角を丸めたカーブを作る
+
+    角は半径 size の円の 1/4 で丸める。円弧は位置 1.0 - size で 1.0 の平らな部分から始まり、右端 (位置 1.0) で値 1.0 - size の縦の線に接する。
+    右端より外は 0.0 なので、値はそこで 0.0 に落ちる。size が 0 なら範囲内がすべて 1.0 の箱型、1 なら全体が円の 1/4 になる。
+
+    Args:
+        size (float): 角丸のサイズ (0.0 - 1.0)。円の半径
+
+    Returns:
+        str: softSelect -softSelectCurve の文字列
+    """
+    if size <= 0.0:
+
+        return _curve_string([(0.0, 1.0), (1.0, 1.0)])
+
+    points = [(1.0 - size + size * math.sin(t), 1.0 - size + size * math.cos(t)) for t in (math.pi / 2 * i / CURVE_SEGMENTS for i in range(CURVE_SEGMENTS + 1))]
+
+    if points[0][0] > 0.0:
+        points.insert(0, (0.0, 1.0))
+
+    return _curve_string(points)
+
+
+def ease_curve(one_range, zero_range):
+    """中心の 1.0 側と端の 0.0 側をなめらかにし、間を直線でつないだカーブを作る
+
+    1.0 側・0.0 側のイーズ範囲では傾きが 0 から直線部分の傾きまで一定の割合で変わる (2 次曲線)。
+    範囲の合計が 1.0 を超える場合は、合計が 1.0 になるよう比率を保って縮める。
+
+    Args:
+        one_range (float): 1.0 側のイーズ範囲 (0.0 - 1.0)
+        zero_range (float): 0.0 側のイーズ範囲 (0.0 - 1.0)
+
+    Returns:
+        str: softSelect -softSelectCurve の文字列
+    """
+    total = one_range + zero_range
+
+    if total > 1.0:
+        one_range /= total
+        zero_range /= total
+
+    # 直線部分の傾き。イーズ範囲では傾きが平均して半分になるので、その分だけ急にして合計の下がり幅を 1.0 にする
+    slope = 2.0 / (2.0 - one_range - zero_range)
+
+    def value_at(p):
+        """位置 p でのカーブの値を求める
+
+        Args:
+            p (float): 位置 (0.0 - 1.0)
+
+        Returns:
+            float: カーブの値
+        """
+        if p < one_range:
+            drop = slope * p * p / (2.0 * one_range)
+        elif p <= 1.0 - zero_range:
+            drop = slope * (p - one_range / 2.0)
+        else:
+            drop = 1.0 - slope * (1.0 - p) ** 2 / (2.0 * zero_range)
+
+        return max(0.0, min(1.0, 1.0 - drop))
+
+    # 浮動小数点の誤差でほぼ同じ位置の点が重ならないよう丸めてからまとめる
+    positions = {0.0, 1.0}
+    positions.update(round(one_range * i / CURVE_SEGMENTS, 6) for i in range(CURVE_SEGMENTS + 1))
+    positions.update(round(1.0 - zero_range + zero_range * i / CURVE_SEGMENTS, 6) for i in range(CURVE_SEGMENTS + 1))
+
+    return _curve_string([(p, value_at(p)) for p in sorted(positions)])
 
 
 def _compile_pattern(pattern, case_sensitive):
@@ -727,7 +895,7 @@ def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normal
     return partners_by_influence
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None):
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
@@ -740,6 +908,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     skinCluster に無いインフルエンスは追加する。やり取りする相手の親・子・normalize_joint は追加せず、skinCluster に無ければそのインフルエンスを編集しない。
     ロックされているインフルエンスは編集せず、正規化でもウェイトを変えない。正規化対象が全部なら、1.0 からロックされたウェイトを引いた残りで配分する。
     親のみで親がロックされているインフルエンス、指定で normalize_joint がロックされているインフルエンスは編集しない。
+    blend_ratios を指定すると、正規化・丸めまで済ませた編集後のウェイトと編集前のウェイトを頂点ごとにその比率で混ぜる。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -750,6 +919,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         normalize_mode (str): 正規化対象。NORMALIZE_ALL / NORMALIZE_PARENT / NORMALIZE_CHILD / NORMALIZE_SPECIFIED / NORMALIZE_NONE
         round_weights (bool): True なら編集後に全インフルエンスのウェイトを丸める
         normalize_joint (str, optional): 正規化対象が指定のときにウェイトをやり取りするジョイント名. Defaults to None.
+        blend_ratios (list[float], optional): vertex_indices の順に並べた、編集後のウェイトを適用する比率 (0.0 - 1.0)。省略時はすべて 1.0. Defaults to None.
 
     Returns:
         tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
@@ -853,6 +1023,10 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
         if round_weights:
             row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns)
+
+        if blend_ratios is not None:
+            ratio = blend_ratios[v]
+            row = [original + (edited - original) * ratio for original, edited in zip(weights[start:start + influence_count], row)]
 
         weights[start:start + influence_count] = row
 
@@ -989,27 +1163,10 @@ def move_weights(obj, vertex_indices, pairs):
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
-def _clear_weights_except(obj, skincluster, influences):
-    """指定したインフルエンス以外のウェイトを全頂点で 0 にする
-
-    正規化は行わない。
-
-    Args:
-        obj (str): 対象のオブジェクト
-        skincluster (str): obj の skinCluster
-        influences (list[str]): ウェイトを残すインフルエンス
-    """
-    clear_influences = nu.list_diff(cmds.skinCluster(skincluster, q=True, influence=True), influences)
-
-    if not clear_influences:
-
-        return
-
-    cmds.skinPercent(skincluster, obj + ".vtx[*]", transformValue=[(influence, 0.0) for influence in clear_influences], normalize=False)
-
-
 def _export_weight(skincluster, filename, dir):
     """skinCluster のウェイトを頂点の接続情報付きで XML にエクスポートする
+
+    ウェイトは小数点以下 5 桁で書き出し、0.001 未満の微小なウェイトも省かない。
 
     Args:
         skincluster (str): エクスポートする skinCluster
@@ -1017,9 +1174,9 @@ def _export_weight(skincluster, filename, dir):
         dir (str): ウェイトファイルのディレクトリ
     """
     if nu.is_format_option_supported():
-        cmds.deformerWeights(filename, export=True, vertexConnections=True, deformer=skincluster, format="XML", path=dir)
+        cmds.deformerWeights(filename, export=True, vertexConnections=True, weightPrecision=5, weightTolerance=0.0000001, deformer=skincluster, format="XML", path=dir)
     else:
-        cmds.deformerWeights(filename, export=True, vertexConnections=True, deformer=skincluster, path=dir)
+        cmds.deformerWeights(filename, export=True, vertexConnections=True, weightPrecision=5, weightTolerance=0.0000001, deformer=skincluster, path=dir)
 
 
 def _duplicate_to_world(obj):
@@ -1166,23 +1323,173 @@ def _snapshot_weights(obj, skincluster):
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
-def transfer_weight(source, targets, vertex_indices_by_target=None):
+def _vertex_component_strings(obj, vertex_indices):
+    """頂点インデックスを、連続する範囲をまとめたコンポーネント文字列にする
+
+    Args:
+        obj (str): メッシュのトランスフォーム
+        vertex_indices (list[int]): 頂点のインデックス
+
+    Returns:
+        list[str]: "obj.vtx[0:9]" のような文字列のリスト
+    """
+    slist = om.MSelectionList()
+    slist.add(obj)
+    dp_obj = slist.getDagPath(0)
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_indices)
+
+    component_list = om.MSelectionList()
+    component_list.add((dp_obj, vtx_comp))
+
+    return list(component_list.getSelectionStrings())
+
+
+def _write_transferred_weights(obj, vertex_indices, transferred, apply_ratio, blend_ratios=None):
+    """転送したウェイトを頂点ごとに正規化し、転送前のウェイトと混ぜて書き込む
+
+    書き込むウェイト = 転送したウェイト * apply_ratio + 転送前のウェイト * (1.0 - apply_ratio)。
+    blend_ratios を指定すると、頂点ごとに apply_ratio にその比率を掛けたものを適用する比率にする。
+    転送したウェイトに無いインフルエンスは、転送したウェイトを 0 として混ぜる。転送したウェイトの合計が 0 の頂点は正規化しない。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム。転送したウェイトのインフルエンスをすべて持つこと
+        vertex_indices (list[int]): 書き込む頂点のインデックス。昇順であること
+        transferred (tuple[list[str], om.MDoubleArray]): (インフルエンスのフルパス, vertex_indices の順に頂点ごとにインフルエンスの順で並べた転送したウェイト)
+        apply_ratio (float): 転送したウェイトを適用する比率
+        blend_ratios (list[float], optional): vertex_indices の順に並べた、apply_ratio に掛ける比率 (0.0 - 1.0)。省略時はすべて 1.0. Defaults to None.
+    """
+    transferred_influences, transferred_weights = transferred
+    transferred_weights = list(transferred_weights)
+    transferred_count = len(transferred_influences)
+
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_indices)
+
+    influence_dps = fn_skin.influenceObjects()
+    influence_count = len(influence_dps)
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    transferred_columns = [column_by_path[influence] for influence in transferred_influences]
+    weights = [0.0] * (len(vertex_indices) * influence_count)
+    ratios = [apply_ratio * ratio for ratio in blend_ratios] if blend_ratios is not None else [apply_ratio] * len(vertex_indices)
+
+    for row_index in range(len(vertex_indices)):
+        transferred_offset = row_index * transferred_count
+        row = transferred_weights[transferred_offset:transferred_offset + transferred_count]
+        total = sum(row)
+        scale = ratios[row_index] / total if total > 0 else ratios[row_index]
+        offset = row_index * influence_count
+
+        for column, weight in zip(transferred_columns, row):
+            weights[offset + column] = weight * scale
+
+    if any(ratio < 1.0 for ratio in ratios):
+        current_weights = fn_skin.getWeights(dp_obj, vtx_comp)[0]
+        weights = [weight + (1.0 - ratios[i // influence_count]) * current for i, (weight, current) in enumerate(zip(weights, current_weights))]
+
+    # 混ぜたウェイトがそのまま入るよう、書き込む間だけ skinCluster の正規化を止める
+    normalize_attr = fn_skin.name() + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    fn_skin.setWeights(dp_obj, vtx_comp, om.MIntArray(range(influence_count)), om.MDoubleArray(weights), normalize=False)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
+
+
+def _transfer_weight_to_vertices(duplicated_source, influences, max_influence, target, target_skincluster, vertex_indices, apply_ratio, soft_weights=None):
+    """バインド済みのターゲットの指定した頂点だけに、ルート直下に複製したソースからウェイトを転送する
+
+    ターゲットをルート直下に複製してソースと同じインフルエンスでバインドし、指定した頂点だけに copySkinWeights (closestPoint) で転送してから、
+    その頂点のウェイトをターゲットへ書き込む。全頂点には転送しないので、頂点の多いメッシュの一部の頂点への転送が速い。
+    ソースのインフルエンスのうち足りないものはターゲットに追加し、ターゲットにだけあるインフルエンスのウェイトは 0 にする。
+    転送したウェイト : 転送前のウェイト = apply_ratio : (1.0 - apply_ratio) で混ぜる。
+    soft_weights を指定すると、その頂点も転送し、頂点ごとに apply_ratio にソフト選択の影響度を掛けた比率で混ぜる。
+
+    Args:
+        duplicated_source (str): ルート直下に複製してフリーズし、ソースのウェイトを写したソース
+        influences (list[str]): ソースのインフルエンス
+        max_influence (int): ソースの skinCluster の maximumInfluences
+        target (str): ウェイトの転送先。skinCluster を持つこと
+        target_skincluster (str): target の skinCluster
+        vertex_indices (list[int]): 転送する頂点のインデックス
+        apply_ratio (float): 転送したウェイトを適用する比率
+        soft_weights (dict[int, float], optional): ソフト選択の頂点インデックスと影響度. Defaults to None.
+    """
+    vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights or {})
+
+    if not vertex_indices:
+
+        return
+
+    duplicated = _duplicate_to_world(target)
+
+    try:
+        cmds.skinCluster(*influences, duplicated, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)
+        cmds.copySkinWeights(duplicated_source, *_vertex_component_strings(duplicated, vertex_indices), noMirror=True, surfaceAssociation="closestPoint", influenceAssociation=["name"])
+
+        dp_duplicated, fn_duplicated_skin = _get_skin_function_set(duplicated)
+        fn_comp = om.MFnSingleIndexedComponent()
+        vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+        fn_comp.addElements(vertex_indices)
+        transferred_weights, _ = fn_duplicated_skin.getWeights(dp_duplicated, vtx_comp)
+        transferred_influences = [dp.fullPathName() for dp in fn_duplicated_skin.influenceObjects()]
+
+    finally:
+        cmds.delete(duplicated)
+
+    backup = _backup_weights(target)
+    missing = nu.list_diff(influences, cmds.skinCluster(target_skincluster, q=True, influence=True))
+
+    try:
+        if missing:
+            cmds.skinCluster(target_skincluster, e=True, addInfluence=missing, weight=0)
+
+        # API で書き込んだウェイトは Undo で元に戻らない
+        _snapshot_weights(target, target_skincluster)
+        _write_transferred_weights(target, vertex_indices, (transferred_influences, transferred_weights), apply_ratio, blend_ratios)
+        _snapshot_weights(target, target_skincluster)
+
+    except Exception:
+        # ターゲットを転送前の状態に戻す
+        added = [influence for influence in missing if influence in cmds.skinCluster(target_skincluster, q=True, influence=True)]
+
+        if added:
+            cmds.skinCluster(target_skincluster, e=True, removeInfluence=added)
+
+        _restore_weights(target, backup)
+
+        raise
+
+
+def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=1.0, soft_weights_by_target=None):
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
     deformerWeights はオブジェクト空間の位置で対応付けるため、ソースとターゲットをそれぞれルート直下に複製してフリーズし、
-    ソースのウェイトを index で写したソースの複製から、ターゲットの複製へ bilinear で転送する。
-    その結果をターゲットへ index でインポートする。
+    ソースのウェイトを写したソースの複製から、ターゲットの複製へ bilinear で転送する。
+    その結果をターゲットへ書き込む。ウェイトを写す・書き込むのは API で行い、bilinear の転送だけ deformerWeights のファイルを使う。
     ターゲットがバインド済みなら現在の skinCluster を維持し、ソースのインフルエンスのうち足りないものを追加する。
     未バインドならソースと同じインフルエンスでバインドする。
     ターゲットにだけあるインフルエンスのウェイトは 0 にする。
-    バインド済みのターゲットで転送する頂点を指定していれば、それ以外の頂点は転送前のウェイトに戻す。
+    バインド済みのターゲットで転送する頂点を指定していれば、bilinear の代わりにソースの複製から copySkinWeights (closestPoint) でその頂点だけに転送する。
     未バインドのターゲットは、頂点の指定によらず全頂点に転送する。
+    バインド済みのターゲットでは、転送する頂点のウェイトを 転送したウェイト : 転送前のウェイト = apply_ratio : (1.0 - apply_ratio) で混ぜる。
+    バインド済みのターゲットで転送する頂点を指定していて soft_weights_by_target にソフト選択があれば、その頂点にも転送し、apply_ratio にソフト選択の影響度を掛けた比率で混ぜる。
 
     Args:
         source (str): ウェイトの転送元。skinCluster を持つこと
         targets (list[str]): ウェイトの転送先
         vertex_indices_by_target (dict[str, list[int]], optional): ターゲットごとの転送する頂点のインデックス。
             含まれないターゲットと値が None のターゲットは全頂点. Defaults to None.
+        apply_ratio (float, optional): バインド済みのターゲットで転送したウェイトを適用する比率. Defaults to 1.0.
+        soft_weights_by_target (dict[str, dict[int, float]], optional): ターゲットごとのソフト選択の頂点インデックスと影響度. Defaults to None.
     """
     source_skincluster = _get_skincluster(source)
 
@@ -1195,27 +1502,27 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
     max_influence = cmds.skinCluster(source_skincluster, q=True, maximumInfluences=True)
 
     temp_dir = tempfile.mkdtemp().replace("\\", "/") + "/"
-    source_filename = "source.xml"
     world_source_filename = "world_source.xml"
-    duplicated_filename = "duplicated.xml"
+    duplicated_source = None
 
     try:
-        _export_weight(source_skincluster, source_filename, temp_dir)
-
+        # 部分転送で copySkinWeights の転送元に使うので、すべてのターゲットを処理するまで残す
         duplicated_source = _duplicate_to_world(source)
+        duplicated_source_skincluster = cmds.skinCluster(*influences, duplicated_source, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-        try:
-            duplicated_source_skincluster = cmds.skinCluster(*influences, duplicated_source, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
-
-            # import は Python の予約語なのでショートネームで指定する
-            cmds.deformerWeights(source_filename, im=True, method="index", deformer=duplicated_source_skincluster, path=temp_dir)
-            _export_weight(duplicated_source_skincluster, world_source_filename, temp_dir)
-
-        finally:
-            cmds.delete(duplicated_source)
+        _restore_weights(duplicated_source, _backup_weights(source))
+        _export_weight(duplicated_source_skincluster, world_source_filename, temp_dir)
 
         for target in targets:
             if target == source:
+                continue
+
+            vertex_indices = (vertex_indices_by_target or {}).get(target)
+            existing_skincluster = _get_skincluster(target)
+
+            if vertex_indices is not None and existing_skincluster:
+                _transfer_weight_to_vertices(duplicated_source, influences, max_influence, target, existing_skincluster, vertex_indices, apply_ratio, (soft_weights_by_target or {}).get(target))
+
                 continue
 
             duplicated = _duplicate_to_world(target)
@@ -1223,8 +1530,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
             try:
                 duplicated_skincluster = cmds.skinCluster(*influences, duplicated, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
+                # import は Python の予約語なのでショートネームで指定する
                 cmds.deformerWeights(world_source_filename, im=True, method="bilinear", deformer=duplicated_skincluster, path=temp_dir)
-                _export_weight(duplicated_skincluster, duplicated_filename, temp_dir)
+                transferred = _backup_weights(duplicated)
 
             finally:
                 cmds.delete(duplicated)
@@ -1246,20 +1554,11 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                 else:
                     target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-                # deformerWeights のインポートは Undo してもウェイトが元に戻らない
+                # API で書き込んだウェイトは Undo で元に戻らない
                 _snapshot_weights(target, target_skincluster)
 
-                cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
-                _clear_weights_except(target, target_skincluster, influences)
-                cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
-
-                vertex_indices = (vertex_indices_by_target or {}).get(target)
-
-                if vertex_indices is not None and not is_new_bind:
-                    # インポートは全頂点に入るので、転送しない頂点を転送前のウェイトに戻す
-                    transfer_vertices = set(vertex_indices)
-                    vertex_count = cmds.polyEvaluate(target, vertex=True)
-                    _restore_weights(target, backup, [v for v in range(vertex_count) if v not in transfer_vertices])
+                vertex_count = cmds.polyEvaluate(target, vertex=True)
+                _write_transferred_weights(target, list(range(vertex_count)), transferred, 1.0 if is_new_bind else apply_ratio)
 
                 _snapshot_weights(target, target_skincluster)
 
@@ -1288,6 +1587,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None):
                 raise
 
     finally:
+        if duplicated_source and cmds.objExists(duplicated_source):
+            cmds.delete(duplicated_source)
+
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
@@ -1571,6 +1873,253 @@ class ReplaceInfluenceDialog(QDialog):
         return clicked.text() if clicked else buttons[-1]
 
 
+class CurvePreview(QWidget):
+    """ソフト選択のカーブを表示するウィジェット. 横軸が位置 (左端が選択の中心)、縦軸が値."""
+
+    def __init__(self, curve, parent=None):
+        """コンストラクタ.
+
+        Args:
+            curve (str): softSelect -softSelectCurve の文字列
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.curve = curve
+
+    def set_curve(self, curve):
+        """表示するカーブを変えて再描画する.
+
+        Args:
+            curve (str): softSelect -softSelectCurve の文字列
+        """
+        self.curve = curve
+        self.update()
+
+    def sample_points(self):
+        """カーブを折れ線で描くための点を求める.
+
+        キーの補間が 0 (なし) なら次のキーまで値を保ち、1 (線形) なら直線、それ以外 (スムーズ・スプライン) は smoothstep で近似する。
+
+        Returns:
+            list[tuple[float, float]]: 位置の昇順に並べた (位置, 値) のリスト。キーが無ければ空
+        """
+        numbers = [float(n) for n in self.curve.split(",") if n.strip()]
+        keys = sorted((numbers[i + 1], numbers[i], int(numbers[i + 2])) for i in range(0, len(numbers) - 2, 3))
+
+        if not keys:
+
+            return []
+
+        points = [(0.0, keys[0][1])]
+
+        for (p0, v0, interpolation), (p1, v1, _) in zip(keys, keys[1:]):
+            for i in range(CURVE_SEGMENTS + 1):
+                t = i / CURVE_SEGMENTS
+
+                if interpolation == 0:
+                    ratio = 0.0 if t < 1.0 else 1.0
+                elif interpolation == 1:
+                    ratio = t
+                else:
+                    ratio = t * t * (3.0 - 2.0 * t)
+
+                points.append((p0 + (p1 - p0) * t, v0 + (v1 - v0) * ratio))
+
+        points.append((1.0, keys[-1][1]))
+
+        return points
+
+    def paintEvent(self, event):
+        """背景・枠とカーブを描く.
+
+        Args:
+            event (QPaintEvent): 描画イベント
+        """
+        margin = 6
+        rect = QRectF(self.rect()).adjusted(margin, margin, -margin, -margin)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#2b2b2b"))
+        painter.setPen(QPen(QColor("#555555"), 1))
+        painter.drawRect(rect)
+
+        path = QPainterPath()
+
+        for i, (position, value) in enumerate(self.sample_points()):
+            point = QPointF(rect.left() + rect.width() * position, rect.bottom() - rect.height() * value)
+
+            if i == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+
+        painter.setPen(QPen(QColor("#e0e0e0"), 2))
+        painter.drawPath(path)
+        painter.end()
+
+
+class SoftSelectCurveDialog(QDialog):
+    """ソフト選択のカーブ設定ダイアログ.
+
+    上にカーブのプレビュー、下にプリセットのボタンとスライダーを置く。
+    プリセットのボタンやスライダーでカーブを変えると、その場でソフト選択に適用する。
+    スライダーの値は閉じたときに呼び出し元に返す。
+    """
+
+    def __init__(self, slider_values, on_closed, parent=None):
+        """コンストラクタ.
+
+        Args:
+            slider_values (dict[str, float]): スライダーの初期値。DEFAULT_CURVE_SLIDER_VALUES と同じキー
+            on_closed (function): ダイアログを閉じたときに、スライダーの値を DEFAULT_CURVE_SLIDER_VALUES と同じキーの辞書で受け取る関数
+            parent (QWidget, optional): 親ウィジェット. Defaults to None.
+        """
+        super().__init__(parent)
+        self.on_closed = on_closed
+
+        self.setWindowTitle("ソフト選択のカーブ設定")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
+        scale = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+        margin = round(10 * scale)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(margin, margin, margin, margin)
+
+        self.curve_preview = CurvePreview(cmds.softSelect(q=True, softSelectCurve=True))
+        self.curve_preview.setFixedSize(round(220 * scale), round(220 * scale))
+        column.addWidget(self.curve_preview, 0, Qt.AlignHCenter)
+
+        self.sliders = {}
+
+        for key in DEFAULT_CURVE_SLIDER_VALUES:
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 100)
+            slider.setValue(round(slider_values[key] * 100))
+            self.sliders[key] = slider
+
+        # 0 側のイーズ範囲はカーブの右端から左へ広がるので、つまみの位置がカーブ上の範囲の境界と同じ向きに動くようにする
+        self.sliders["ease_zero"].setInvertedAppearance(True)
+
+        # スライダーは対応するプリセットのボタンを押すまで使えない
+        self.enable_sliders([])
+
+        self.sliders["round_size"].valueChanged.connect(self.on_round)
+        self.sliders["ease_one"].valueChanged.connect(self.on_ease)
+        self.sliders["ease_zero"].valueChanged.connect(self.on_ease)
+
+        preset_grid = QGridLayout()
+        preset_grid.setColumnStretch(2, 1)
+
+        for row, (label, handler) in enumerate((("リニア", self.on_linear), ("サインカーブ", self.on_sine), ("角丸", self.on_round), ("イーズ", self.on_ease))):
+            button = QPushButton(label)
+            button.clicked.connect(handler)
+            preset_grid.addWidget(button, row, 0)
+
+        preset_grid.addWidget(QLabel("サイズ"), 2, 1)
+        preset_grid.addWidget(self.sliders["round_size"], 2, 2)
+        preset_grid.addWidget(QLabel("1側"), 3, 1)
+        preset_grid.addWidget(self.sliders["ease_one"], 3, 2)
+        preset_grid.addWidget(QLabel("0側"), 4, 1)
+        preset_grid.addWidget(self.sliders["ease_zero"], 4, 2)
+        column.addLayout(preset_grid)
+
+        falloff_group = QButtonGroup(self)
+        falloff_row = QHBoxLayout()
+        current_falloff = cmds.softSelect(q=True, softSelectFalloff=True)
+
+        for label, falloff in (("Volume", SOFT_SELECT_VOLUME), ("Surface", SOFT_SELECT_SURFACE), ("Global", SOFT_SELECT_GLOBAL), ("Object", SOFT_SELECT_OBJECT)):
+            radio_button = QRadioButton(label)
+            radio_button.setChecked(falloff == current_falloff)
+            radio_button.clicked.connect(lambda *args, falloff=falloff: self.set_falloff(falloff))
+            falloff_group.addButton(radio_button)
+            falloff_row.addWidget(radio_button)
+
+        falloff_row.addStretch()
+        column.addLayout(falloff_row)
+
+    def get_slider_values(self):
+        """スライダーの値を取得する.
+
+        Returns:
+            dict[str, float]: DEFAULT_CURVE_SLIDER_VALUES と同じキーで、0.0 - 1.0 の値
+        """
+        return {key: slider.value() / 100.0 for key, slider in self.sliders.items()}
+
+    def set_curve(self, curve):
+        """カーブをプレビューに表示し、ソフト選択に適用する.
+
+        Args:
+            curve (str): softSelect -softSelectCurve の文字列
+        """
+        self.curve_preview.set_curve(curve)
+        cmds.softSelect(e=True, softSelectCurve=curve)
+
+    def set_falloff(self, falloff):
+        """ソフト選択の減衰モードを切り替える.
+
+        Args:
+            falloff (int): softSelect -softSelectFalloff の値。SOFT_SELECT_VOLUME / SOFT_SELECT_SURFACE / SOFT_SELECT_GLOBAL / SOFT_SELECT_OBJECT
+        """
+        cmds.softSelect(e=True, softSelectFalloff=falloff)
+
+    def enable_sliders(self, keys):
+        """指定したスライダーだけを使えるようにし、他は無効にする.
+
+        Args:
+            keys (list[str]): 使えるようにするスライダーのキー。DEFAULT_CURVE_SLIDER_VALUES のキー
+        """
+        for key, slider in self.sliders.items():
+            slider.setEnabled(key in keys)
+
+    def on_linear(self, *args):
+        """リニアのプリセットをカーブに設定する. スライダーはすべて無効にする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.enable_sliders([])
+        self.set_curve(linear_curve())
+
+    def on_sine(self, *args):
+        """サインカーブのプリセットをカーブに設定する. スライダーはすべて無効にする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.enable_sliders([])
+        self.set_curve(sine_curve())
+
+    def on_round(self, *args):
+        """角丸のプリセットを、サイズのスライダーの値でカーブに設定する. サイズのスライダーだけを使えるようにする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.enable_sliders(["round_size"])
+        self.set_curve(round_curve(self.get_slider_values()["round_size"]))
+
+    def on_ease(self, *args):
+        """イーズのプリセットを、1 側・0 側のスライダーの値でカーブに設定する. 1 側・0 側のスライダーだけを使えるようにする.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        self.enable_sliders(["ease_one", "ease_zero"])
+        values = self.get_slider_values()
+        self.set_curve(ease_curve(values["ease_one"], values["ease_zero"]))
+
+    def done(self, result):
+        """ダイアログを閉じるときに、スライダーの値を呼び出し元に返す.
+
+        Args:
+            result (int): ダイアログの結果
+        """
+        self.on_closed(self.get_slider_values())
+        super().done(result)
+
+
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     """ここにツールの説明."""
 
@@ -1621,6 +2170,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 正規化しないで編集するために Normalize Weights を None にした skinCluster
         self.unnormalized_skinclusters = set()
+
+        # ソフト選択のカーブ設定ダイアログのスライダーの値
+        self.curve_slider_values = dict(DEFAULT_CURVE_SLIDER_VALUES)
+
+        # 開いているソフト選択のカーブ設定ダイアログ。開いていなければ None
+        self.curve_dialog = None
 
         # 設定を UI に反映している間は変更による保存をしない
         self.is_applying_settings = False
@@ -1887,6 +2442,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             button.clicked.connect(handler)
             row.addWidget(button)
 
+        self.le_apply_ratio = QLineEdit("1.0")
+        validator = QDoubleValidator(0.0, 1.0, 3, self)
+        validator.setNotation(QDoubleValidator.StandardNotation)
+        self.le_apply_ratio.setValidator(validator)
+        self.le_apply_ratio.setFixedWidth(self.le_apply_ratio.fontMetrics().horizontalAdvance("0.000") + round(12 * scale))
+        self.slider_apply_ratio = QSlider(Qt.Horizontal)
+        self.slider_apply_ratio.setRange(0, 100)
+        self.slider_apply_ratio.setValue(100)
+        self.le_apply_ratio.textEdited.connect(self.on_apply_ratio_edited)
+        self.slider_apply_ratio.valueChanged.connect(self.on_apply_ratio_slider_changed)
+
+        apply_ratio_row = QHBoxLayout()
+        apply_ratio_row.setSpacing(spacing)
+        apply_ratio_row.addWidget(QLabel("適用率"))
+        apply_ratio_row.addWidget(self.le_apply_ratio)
+        apply_ratio_row.addWidget(self.slider_apply_ratio, 1)
+        column.addLayout(apply_ratio_row)
+
         column.addWidget(self.create_separator())
 
         self.rb_sort_by_weight = QRadioButton("ウェイト順")
@@ -2024,6 +2597,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             edit_mode_group.addButton(radio_button)
             edit_mode_row.addWidget(radio_button)
 
+        curve_button = QPushButton("カーブ設定")
+        curve_button.clicked.connect(self.on_soft_select_curve)
+        edit_mode_row.addWidget(curve_button)
         column.addLayout(edit_mode_row)
 
         value_row = QHBoxLayout()
@@ -2067,12 +2643,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_row = QHBoxLayout()
         normalize_row.setSpacing(spacing)
 
-        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_specified, self.rb_normalize_none):
+        for radio_button in (self.rb_normalize_all, self.rb_normalize_parent, self.rb_normalize_child, self.rb_normalize_none):
             normalize_group.addButton(radio_button)
             normalize_row.addWidget(radio_button)
 
-        normalize_row.insertWidget(normalize_row.indexOf(self.rb_normalize_none), self.le_normalize_joint, 1)
         column.addLayout(normalize_row)
+
+        normalize_group.addButton(self.rb_normalize_specified)
+        normalize_specified_row = QHBoxLayout()
+        normalize_specified_row.setSpacing(spacing)
+        normalize_specified_row.addWidget(self.rb_normalize_specified)
+        normalize_specified_row.addWidget(self.le_normalize_joint, 1)
+        column.addLayout(normalize_specified_row)
 
         self.rb_normalize_all.clicked.connect(self.on_normalize_mode_changed)
         self.rb_normalize_parent.clicked.connect(self.on_normalize_mode_changed)
@@ -2140,6 +2722,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
         settings["normalize_joint"] = ""
+        settings["apply_ratio"] = "1.0"
+        settings["curve_sliders"] = dict(DEFAULT_CURVE_SLIDER_VALUES)
 
         return settings
 
@@ -2165,6 +2749,15 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
+
+            if "apply_ratio" in settings:
+                self.le_apply_ratio.setText(str(settings["apply_ratio"]))
+                self.on_apply_ratio_edited(self.le_apply_ratio.text())
+
+            if isinstance(settings.get("curve_sliders"), dict):
+                for key in DEFAULT_CURVE_SLIDER_VALUES:
+                    if key in settings["curve_sliders"]:
+                        self.curve_slider_values[key] = min(max(float(settings["curve_sliders"][key]), 0.0), 1.0)
 
         finally:
             self.is_applying_settings = False
@@ -2203,6 +2796,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         settings["display_digits"] = self.le_display_digits.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
+        settings["apply_ratio"] = self.le_apply_ratio.text()
+        settings["curve_sliders"] = self.curve_slider_values
 
         try:
             os.makedirs(os.path.dirname(settings_path), exist_ok=True)
@@ -2224,6 +2819,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.le_display_digits.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
+        self.le_apply_ratio.textChanged.connect(self.save_settings)
 
     def on_reset_ui(self, *args):
         """UI を初期値に戻す. 保存しない肯定フィルタ・否定フィルタ・追加パターン・表示をロックと、スプレッドシートの列幅も戻す.
@@ -2323,8 +2919,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_relative_table_context_menu(self, table, pos):
         """親・子の表のセルのコンテキストメニューを表示する.
 
-        バインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
-        バインド済みなら、スプレッドシートとシーンで選択する項目を表示し、ウェイトが 0 なら微細なウェイト値を付与する項目も加える。
+        表示しているオブジェクトにバインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        それ以外なら、スプレッドシートとシーンで選択する項目と正規化対象に指定する項目を表示する。
+        表示しているオブジェクトにバインド済みでウェイトが 0 なら、微細なウェイト値を付与する項目も加える。
 
         Args:
             table (QTableWidget): 右クリックした表
@@ -2332,7 +2929,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """
         item = table.itemAt(pos)
 
-        if item is None or self.table_object is None:
+        if item is None:
 
             return
 
@@ -2341,7 +2938,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
 
-        if name not in self.average_weight_by_name:
+        if self.table_object is not None and name not in self.average_weight_by_name:
             add_influence_action = menu.addAction("インフルエンスを追加")
             add_influence_action.triggered.connect(lambda *args: self.add_relative_influence(path))
 
@@ -2350,8 +2947,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             select_influence_action.triggered.connect(lambda *args: self.select_table_influence(name))
             select_joint_action = menu.addAction("シーンで選択")
             select_joint_action.triggered.connect(lambda *args: self.select_scene_joint(path))
+            specify_action = menu.addAction("正規化対象に指定")
+            specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(name))
 
-            if self.average_weight_by_name[name] == 0.0:
+            if self.table_object is not None and self.average_weight_by_name[name] == 0.0:
                 tiny_weight_action = menu.addAction("微細なウェイト値を付与")
                 tiny_weight_action.triggered.connect(lambda *args: self.set_tiny_weight(name))
 
@@ -2647,6 +3246,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """選択頂点で指定したインフルエンスのウェイトを編集し、表を更新する.
 
         オブジェクトだけを選択している場合は全頂点を編集する。
+        ソフト選択が有効なら、ソフト選択の頂点も編集し、編集結果をソフト選択の影響度で編集前のウェイトと混ぜる。
         表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
 
         Args:
@@ -2660,6 +3260,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.update_table()
 
             return
+
+        # 全頂点を編集するときはソフト選択を考慮しない
+        selected_vertices = vertex_indices is not None
 
         if vertex_indices is None:
             vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
@@ -2679,7 +3282,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.disable_normalization_if_needed(obj)
 
         normalize_joint = self.le_normalize_joint.text().strip()
-        limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint)
+        blend_ratios = None
+        soft_weights = get_soft_selection_weights().get(obj)
+
+        if soft_weights and selected_vertices:
+            vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
+
+        limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
 
         if limited:
             partner_label = {NORMALIZE_PARENT: "親", NORMALIZE_CHILD: "子", NORMALIZE_SPECIFIED: normalize_joint}[normalize_mode]
@@ -2689,6 +3298,29 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             cmds.warning("子のウェイトがすべて0の頂点は、配分先が決まらないため減らせません。")
 
         self.update_table()
+
+    def on_soft_select_curve(self, *args):
+        """ソフト選択のカーブ設定ダイアログを開く. 既に開いていれば前面に出す.
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        if self.curve_dialog is None:
+            self.curve_dialog = SoftSelectCurveDialog(self.curve_slider_values, self.on_curve_dialog_closed, self)
+            self.curve_dialog.show()
+        else:
+            self.curve_dialog.raise_()
+            self.curve_dialog.activateWindow()
+
+    def on_curve_dialog_closed(self, slider_values):
+        """ソフト選択のカーブ設定ダイアログのスライダーの値を記憶して保存する.
+
+        Args:
+            slider_values (dict[str, float]): DEFAULT_CURVE_SLIDER_VALUES と同じキーのスライダーの値
+        """
+        self.curve_slider_values = slider_values
+        self.curve_dialog = None
+        self.save_settings()
 
     def disable_normalization_if_needed(self, obj):
         """正規化対象が正規化しないなら、skinCluster の Normalize Weights を None にして記録する.
@@ -2930,6 +3562,11 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         lock_unselected_action.triggered.connect(self.on_lock_unselected_influences)
         replace_action = menu.addAction("インフルエンスの置換")
         replace_action.triggered.connect(self.on_replace_influences)
+
+        # 表示しているオブジェクトのウェイトや頂点を扱う項目は、オブジェクトが無ければ実行できない
+        if self.table_object is None:
+            for action in (select_vertices_action, zero_unselected_action, lock_unselected_action, replace_action):
+                action.setEnabled(False)
 
         # 指定できるのは 1 つなので、選択ではなく右クリックした行のジョイントを対象にする
         if clicked_influence_item and _find_joints(clicked_influence_item.text()):
@@ -3242,6 +3879,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """Copy したオブジェクトの先頭から選択オブジェクトへウェイトを転送する.
 
         コンポーネントを選択していれば、バインド済みのオブジェクトにはその頂点だけに転送する。未バインドならメッシュ全体に転送する。
+        ソフト選択が有効なら、バインド済みのオブジェクトにはソフト選択の頂点にも転送し、適用率にソフト選択の影響度を掛ける。
         """
         if not self.copied_objects:
             cmds.warning("Copy されたオブジェクトがありません")
@@ -3262,7 +3900,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        transfer_weight(source, [obj for obj, _ in selections], dict(selections))
+        transfer_weight(source, [obj for obj, _ in selections], dict(selections), self.get_apply_ratio(), get_soft_selection_weights())
 
     @deco.undo_chunk
     def on_transfer(self, *args):
@@ -3274,7 +3912,47 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        transfer_weight(selections[0], selections[1:])
+        transfer_weight(selections[0], selections[1:], apply_ratio=self.get_apply_ratio())
+
+    def on_apply_ratio_edited(self, text):
+        """適用率のエディットボックスを書き換えたら、スライダーを同じ値にする.
+
+        Args:
+            text (str): 書き換えた後のエディットボックスの文字列
+        """
+        try:
+            value = float(text)
+
+        except ValueError:
+
+            return
+
+        self.slider_apply_ratio.blockSignals(True)
+        self.slider_apply_ratio.setValue(round(min(max(value, 0.0), 1.0) * 100))
+        self.slider_apply_ratio.blockSignals(False)
+
+    def on_apply_ratio_slider_changed(self, value):
+        """適用率のスライダーを動かしたら、エディットボックスを同じ値にする.
+
+        Args:
+            value (int): スライダーの値。適用率の 100 倍
+        """
+        self.le_apply_ratio.setText("%.2f" % (value / 100.0))
+
+    def get_apply_ratio(self):
+        """Paste / Transfer の適用率を取得する.
+
+        Returns:
+            float: エディットボックスの値を [0.0, 1.0] に収めたもの。数値でなければスライダーの値
+        """
+        try:
+            value = float(self.le_apply_ratio.text())
+
+        except ValueError:
+
+            return self.slider_apply_ratio.value() / 100.0
+
+        return min(max(value, 0.0), 1.0)
 
 
 def maya_main_window():
