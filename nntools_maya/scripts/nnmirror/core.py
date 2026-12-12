@@ -748,6 +748,25 @@ def _get_import_targets(objects):
     return objects, vertex_indices, unskined_objects
 
 
+def _warn_failed_imports(objects):
+    """ウェイトをインポートできなかったオブジェクトをダイアログで知らせ、選べばそのオブジェクトを選択する
+
+    Args:
+        objects (list[str]): ウェイトをインポートできなかったオブジェクト
+    """
+    if not objects:
+
+        return
+
+    select_meshes = "メッシュを選択"
+    close = "閉じる"
+    message = "インポートに失敗したメッシュがあります。\n" + "\n".join(objects)
+    result = cmds.confirmDialog(title="Import Weight", message=message, button=[select_meshes, close], defaultButton=close, cancelButton=close, dismissString=close)
+
+    if result == select_meshes:
+        cmds.select(objects, replace=True)
+
+
 def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=True, remap=False):
     """ウェイトをXMLからインポートする
 
@@ -772,6 +791,7 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
     # 読み替え時はインフルエンス名を書き換えたウェイトファイルを一時ディレクトリに作ってインポートする
     import_dir = dir
     remap_cache = {}
+    failed_objects = []
 
     if remap:
         import_dir = tempfile.mkdtemp().replace("\\", "/") + "/"
@@ -802,6 +822,7 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                 max_influence = 4
 
             if len(influence_list) == 0:
+                failed_objects.append(obj)
                 continue
 
             renamed = {}
@@ -810,9 +831,11 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
                 result, targets = _resolve_influences(influence_list, remap_cache, f"Import Weight: {filename}")
 
                 if result == REMAP_ABORT:
+                    failed_objects.extend(objects[objects.index(obj):])
                     break
 
                 if result == REMAP_SKIP:
+                    failed_objects.append(obj)
                     continue
 
                 # deformerWeights は一意な短い名前でしかインフルエンスを照合できないため、インポートの間だけ読み替え先を一意な名前にする
@@ -861,16 +884,23 @@ def import_weight(objects=None, method=BM_BILINEAR, specified_name=None, unbind=
 
                 except:
                     print(f"bind error: {obj}")
+                    failed_objects.append(obj)
+                    _restore_names(renamed)
+                    continue
 
             # インポート
             cmds.deformerWeights(filename, im=True, method=method, deformer=skincluster, path=import_dir)
             cmds.skinCluster(skincluster, e=True, forceNormalizeWeights=True)
             _restore_names(renamed)
 
+        else:
+            failed_objects.append(obj)
+
     if remap:
         shutil.rmtree(import_dir, ignore_errors=True)
 
     cmds.select(current_selections, replace=True)
+    _warn_failed_imports(failed_objects)
 
 
 def _import_weight_partial(obj, vertex_indices, influences, dir, filename, method):
@@ -1088,6 +1118,7 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
 
     dir = re.sub(r'/scenes/.+$', '/weights/', currentScene, 1)
     remap_cache = {}
+    failed_objects = []
 
     for obj in objects:
         # meshでなければskip
@@ -1104,11 +1135,13 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
         # ウェイトファイルがあるオブジェクトだけ処理
         print(dir + filename)
         if not nu.exist_file(dir, filename):
+            failed_objects.append(obj)
             continue
 
         weight_file = FastWeightFile.read(dir + filename)
 
         if len(weight_file.influences) == 0:
+            failed_objects.append(obj)
             continue
 
         # 頂点インデックスでウェイトを設定するため頂点数が異なるメッシュには適用しない
@@ -1119,6 +1152,7 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
 
         if fn_mesh.numVertices != weight_file.vertex_count:
             print(f"vertex count mismatch: {obj} (file: {weight_file.vertex_count}, mesh: {fn_mesh.numVertices})")
+            failed_objects.append(obj)
             continue
 
         # インフルエンス名と一致するジョイントがシーン内に無ければ警告
@@ -1128,9 +1162,11 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
             result, targets = _resolve_influences(weight_file.influences, remap_cache, f"Fast Import: {filename}")
 
             if result == REMAP_ABORT:
+                failed_objects.extend(objects[objects.index(obj):])
                 break
 
             if result == REMAP_SKIP:
+                failed_objects.append(obj)
                 continue
 
             # 作成したジョイントで既存の名前が一意でなくなる場合があるため、パーシャルパスは読み替え先が全て決まってから求める
@@ -1184,6 +1220,7 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
 
         except:
             print(f"bind error: {obj}")
+            failed_objects.append(obj)
             continue
 
         cmds.setAttr(skincluster + ".maxInfluences", weight_file.max_influences)
@@ -1204,6 +1241,7 @@ def fast_import_weight(objects=None, specified_name=None, remap=False):
         om.MGlobal.displayInfo(f"ウェイトインポート完了: {dir + filename}")
 
     cmds.select(current_selections, replace=True)
+    _warn_failed_imports(failed_objects)
 
 
 def _get_pose_world_matrices(pose):
