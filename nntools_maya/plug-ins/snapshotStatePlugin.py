@@ -10,6 +10,7 @@ import maya.api.OpenMayaAnim as oma
 
 # コマンド名
 kPluginCmdName = "snapshotState"
+kSetWeightsCmdName = "undoableSetWeights"
 
 
 def maya_useNewAPI():
@@ -160,9 +161,50 @@ class SnapshotState(om.MPxCommand):
         return True
 
 
+class UndoableSetWeights(om.MPxCommand):
+    """指定した頂点のウェイトを正規化せずに設定し、その頂点の分だけを Undo/Redo で書き戻すコマンドクラス
+
+    ウェイトはコマンドの引数では渡さず、plugin_util.snapshotState.set_weights がモジュールに置いたものを使う。
+    """
+    def __init__(self):
+        om.MPxCommand.__init__(self)
+
+        self.dp_obj = None
+        self.fn_skin = None
+        self.vtx_comp = None
+        self.influence_indices = None
+        self.new_weights = None
+        self.old_weights = None
+
+    def doIt(self, args):
+        """実行時の処理"""
+        # 呼び出し元の set_weights がインポート済みなので、モジュールのコードは再実行されない
+        from plugin_util import snapshotState
+
+        self.dp_obj, self.fn_skin, self.vtx_comp, self.influence_indices, self.new_weights = snapshotState.pending_set_weights
+        self.old_weights = self.fn_skin.setWeights(self.dp_obj, self.vtx_comp, self.influence_indices, self.new_weights, normalize=False, returnOldWeights=True)
+
+    def redoIt(self):
+        """Redo時の処理"""
+        self.fn_skin.setWeights(self.dp_obj, self.vtx_comp, self.influence_indices, self.new_weights, normalize=False)
+
+    def undoIt(self):
+        """Undo時の処理"""
+        self.fn_skin.setWeights(self.dp_obj, self.vtx_comp, self.influence_indices, self.old_weights, normalize=False)
+
+    def isUndoable(self):
+        """Undo可能ならTrueを返す"""
+        return True
+
+
 def cmdCreator():
     """コマンドのクラスを返す"""
     return SnapshotState()
+
+
+def setWeightsCmdCreator():
+    """undoableSetWeights のコマンドのクラスを返す"""
+    return UndoableSetWeights()
 
 
 def syntaxCreator():
@@ -198,6 +240,12 @@ def initializePlugin(mobject):
     except Exception:
         sys.stderr.write('Failed to register command: ' + kPluginCmdName)
 
+    try:
+        mplugin.registerCommand(kSetWeightsCmdName, setWeightsCmdCreator)
+
+    except Exception:
+        sys.stderr.write('Failed to register command: ' + kSetWeightsCmdName)
+
 
 def uninitializePlugin(mobject):
     """プラグインを無効にした際の処理"""
@@ -210,3 +258,9 @@ def uninitializePlugin(mobject):
 
     except Exception:
         sys.stderr.write('Failed to unregister command: ' + kPluginCmdName)
+
+    try:
+        mplugin.deregisterCommand(kSetWeightsCmdName)
+
+    except Exception:
+        sys.stderr.write('Failed to unregister command: ' + kSetWeightsCmdName)
