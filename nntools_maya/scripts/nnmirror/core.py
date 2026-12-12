@@ -2094,25 +2094,23 @@ class NN_ToolWindow(object):
             new_matrix[8:11] = [new_bz.x, new_bz.y, new_bz.z]
 
         # 子があればワールドマトリックスを取得
-        children = cmds.listRelatives(joint, children=True, fullPath=True)
-        child_matrix = None
-        if children:
-            child_matrix = cmds.xform(children[0], query=True, matrix=True, worldSpace=True)
+        children = cmds.listRelatives(joint, children=True, fullPath=True) or []
+        child_matrices = [cmds.xform(child, query=True, matrix=True, worldSpace=True) for child in children]
 
         # 新しいマトリクスを適用
         cmds.xform(joint, matrix=new_matrix, worldSpace=True)
-        
+
         # 回転をフリーズ
         cmds.makeIdentity(joint, apply=True, rotate=True)
 
         # 子を復帰
-        if child_matrix:
-            cmds.xform(children[0], matrix=child_matrix, worldSpace=True)
-            cmds.makeIdentity(children[0], apply=True, rotate=True)
+        for child, child_matrix in zip(children, child_matrices):
+            cmds.xform(child, matrix=child_matrix, worldSpace=True)
+            cmds.makeIdentity(child, apply=True, rotate=True)
 
     def onSymmetrizeJointOriPos(self, *args):
         # 選択されたジョイントを取得
-        selected_joints = cmds.ls(selection=True, type='joint')
+        selected_joints = cmds.ls(selection=True, type='joint', long=True)
         if not selected_joints:
             cmds.error("ジョイントを選択してください。")
             return
