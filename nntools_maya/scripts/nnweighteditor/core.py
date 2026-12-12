@@ -989,25 +989,6 @@ def move_weights(obj, vertex_indices, pairs):
     _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
-def _clear_weights_except(obj, skincluster, influences):
-    """指定したインフルエンス以外のウェイトを全頂点で 0 にする
-
-    正規化は行わない。
-
-    Args:
-        obj (str): 対象のオブジェクト
-        skincluster (str): obj の skinCluster
-        influences (list[str]): ウェイトを残すインフルエンス
-    """
-    clear_influences = nu.list_diff(cmds.skinCluster(skincluster, q=True, influence=True), influences)
-
-    if not clear_influences:
-
-        return
-
-    cmds.skinPercent(skincluster, obj + ".vtx[*]", transformValue=[(influence, 0.0) for influence in clear_influences], normalize=False)
-
-
 def _export_weight(skincluster, filename, dir):
     """skinCluster のウェイトを頂点の接続情報付きで XML にエクスポートする
 
@@ -1088,17 +1069,15 @@ def _backup_weights(obj):
     return influences, weights
 
 
-def _restore_weights(obj, backup, vertex_indices=None, ratio=1.0):
+def _restore_weights(obj, backup, vertex_indices=None):
     """_backup_weights で取得したウェイトを正規化せずに書き戻す
 
     取得した後で追加されたインフルエンスのウェイトは 0 にする。
-    ratio が 1.0 未満なら、取得したウェイトと現在のウェイトを ratio : (1.0 - ratio) で混ぜたものを書き戻す。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         backup (tuple[list[str], om.MDoubleArray]): _backup_weights の返り値
         vertex_indices (list[int], optional): 書き戻す頂点のインデックス。省略時は全頂点. Defaults to None.
-        ratio (float, optional): 取得したウェイトを書き戻す比率. Defaults to 1.0.
     """
     backup_influences, backup_weights = backup
     dp_obj, fn_skin = _get_skin_function_set(obj)
@@ -1121,19 +1100,13 @@ def _restore_weights(obj, backup, vertex_indices=None, ratio=1.0):
     column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
     backup_columns = [column_by_path[influence] for influence in backup_influences]
     backup_count = len(backup_influences)
-    influence_count = len(influence_dps)
-    current_weights = fn_skin.getWeights(dp_obj, vtx_comp)[0] if ratio < 1.0 else None
     weights = []
 
-    for row_index, v in enumerate(vertex_indices):
-        row = [0.0] * influence_count
+    for v in vertex_indices:
+        row = [0.0] * len(influence_dps)
 
         for i, column in enumerate(backup_columns):
             row[column] = backup_weights[v * backup_count + i]
-
-        if current_weights is not None:
-            offset = row_index * influence_count
-            row = [ratio * weight + (1.0 - ratio) * current_weights[offset + column] for column, weight in enumerate(row)]
 
         weights.extend(row)
 
@@ -1198,6 +1171,61 @@ def _vertex_component_strings(obj, vertex_indices):
     return list(component_list.getSelectionStrings())
 
 
+def _write_transferred_weights(obj, vertex_indices, transferred, apply_ratio):
+    """転送したウェイトを頂点ごとに正規化し、転送前のウェイトと混ぜて書き込む
+
+    書き込むウェイト = 転送したウェイト * apply_ratio + 転送前のウェイト * (1.0 - apply_ratio)。
+    転送したウェイトに無いインフルエンスは、転送したウェイトを 0 として混ぜる。転送したウェイトの合計が 0 の頂点は正規化しない。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム。転送したウェイトのインフルエンスをすべて持つこと
+        vertex_indices (list[int]): 書き込む頂点のインデックス。昇順であること
+        transferred (tuple[list[str], om.MDoubleArray]): (インフルエンスのフルパス, vertex_indices の順に頂点ごとにインフルエンスの順で並べた転送したウェイト)
+        apply_ratio (float): 転送したウェイトを適用する比率
+    """
+    transferred_influences, transferred_weights = transferred
+    transferred_weights = list(transferred_weights)
+    transferred_count = len(transferred_influences)
+
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_indices)
+
+    influence_dps = fn_skin.influenceObjects()
+    influence_count = len(influence_dps)
+    column_by_path = {dp.fullPathName(): i for i, dp in enumerate(influence_dps)}
+    transferred_columns = [column_by_path[influence] for influence in transferred_influences]
+    weights = [0.0] * (len(vertex_indices) * influence_count)
+
+    for row_index in range(len(vertex_indices)):
+        transferred_offset = row_index * transferred_count
+        row = transferred_weights[transferred_offset:transferred_offset + transferred_count]
+        total = sum(row)
+        scale = apply_ratio / total if total > 0 else apply_ratio
+        offset = row_index * influence_count
+
+        for column, weight in zip(transferred_columns, row):
+            weights[offset + column] = weight * scale
+
+    if apply_ratio < 1.0:
+        current_weights = fn_skin.getWeights(dp_obj, vtx_comp)[0]
+        keep_ratio = 1.0 - apply_ratio
+        weights = [weight + keep_ratio * current for weight, current in zip(weights, current_weights)]
+
+    # 混ぜたウェイトがそのまま入るよう、書き込む間だけ skinCluster の正規化を止める
+    normalize_attr = fn_skin.name() + ".normalizeWeights"
+    normalize_mode = cmds.getAttr(normalize_attr)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, 0)
+
+    fn_skin.setWeights(dp_obj, vtx_comp, om.MIntArray(range(influence_count)), om.MDoubleArray(weights), normalize=False)
+
+    if normalize_mode != 0:
+        cmds.setAttr(normalize_attr, normalize_mode)
+
+
 def _transfer_weight_to_vertices(duplicated_source, influences, max_influence, target, target_skincluster, vertex_indices, apply_ratio):
     """バインド済みのターゲットの指定した頂点だけに、ルート直下に複製したソースからウェイトを転送する
 
@@ -1231,7 +1259,7 @@ def _transfer_weight_to_vertices(duplicated_source, influences, max_influence, t
         fn_comp = om.MFnSingleIndexedComponent()
         vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
         fn_comp.addElements(vertex_indices)
-        transferred_weights, transferred_count = fn_duplicated_skin.getWeights(dp_duplicated, vtx_comp)
+        transferred_weights, _ = fn_duplicated_skin.getWeights(dp_duplicated, vtx_comp)
         transferred_influences = [dp.fullPathName() for dp in fn_duplicated_skin.influenceObjects()]
 
     finally:
@@ -1246,38 +1274,7 @@ def _transfer_weight_to_vertices(duplicated_source, influences, max_influence, t
 
         # API で書き込んだウェイトは Undo で元に戻らない
         _snapshot_weights(target, target_skincluster)
-
-        dp_obj, fn_skin = _get_skin_function_set(target)
-        fn_comp = om.MFnSingleIndexedComponent()
-        vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
-        fn_comp.addElements(vertex_indices)
-        current_weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
-
-        column_by_path = {dp.fullPathName(): i for i, dp in enumerate(fn_skin.influenceObjects())}
-        transferred_columns = [column_by_path[influence] for influence in transferred_influences]
-        weights = []
-
-        for row_index in range(len(vertex_indices)):
-            row = [0.0] * influence_count
-
-            for i, column in enumerate(transferred_columns):
-                row[column] = transferred_weights[row_index * transferred_count + i]
-
-            offset = row_index * influence_count
-            weights.extend(apply_ratio * weight + (1.0 - apply_ratio) * current_weights[offset + column] for column, weight in enumerate(row))
-
-        # 混ぜたウェイトがそのまま入るよう、書き込む間だけ skinCluster の正規化を止める
-        normalize_attr = target_skincluster + ".normalizeWeights"
-        normalize_mode = cmds.getAttr(normalize_attr)
-
-        if normalize_mode != 0:
-            cmds.setAttr(normalize_attr, 0)
-
-        fn_skin.setWeights(dp_obj, vtx_comp, om.MIntArray(range(influence_count)), om.MDoubleArray(weights), normalize=False)
-
-        if normalize_mode != 0:
-            cmds.setAttr(normalize_attr, normalize_mode)
-
+        _write_transferred_weights(target, vertex_indices, (transferred_influences, transferred_weights), apply_ratio)
         _snapshot_weights(target, target_skincluster)
 
     except Exception:
@@ -1296,8 +1293,8 @@ def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=
     """ソースのウェイトをターゲットへワールド空間の位置で bilinear 転送する
 
     deformerWeights はオブジェクト空間の位置で対応付けるため、ソースとターゲットをそれぞれルート直下に複製してフリーズし、
-    ソースのウェイトを index で写したソースの複製から、ターゲットの複製へ bilinear で転送する。
-    その結果をターゲットへ index でインポートする。
+    ソースのウェイトを写したソースの複製から、ターゲットの複製へ bilinear で転送する。
+    その結果をターゲットへ書き込む。ウェイトを写す・書き込むのは API で行い、bilinear の転送だけ deformerWeights のファイルを使う。
     ターゲットがバインド済みなら現在の skinCluster を維持し、ソースのインフルエンスのうち足りないものを追加する。
     未バインドならソースと同じインフルエンスでバインドする。
     ターゲットにだけあるインフルエンスのウェイトは 0 にする。
@@ -1323,20 +1320,15 @@ def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=
     max_influence = cmds.skinCluster(source_skincluster, q=True, maximumInfluences=True)
 
     temp_dir = tempfile.mkdtemp().replace("\\", "/") + "/"
-    source_filename = "source.xml"
     world_source_filename = "world_source.xml"
-    duplicated_filename = "duplicated.xml"
     duplicated_source = None
 
     try:
-        _export_weight(source_skincluster, source_filename, temp_dir)
-
         # 部分転送で copySkinWeights の転送元に使うので、すべてのターゲットを処理するまで残す
         duplicated_source = _duplicate_to_world(source)
         duplicated_source_skincluster = cmds.skinCluster(*influences, duplicated_source, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-        # import は Python の予約語なのでショートネームで指定する
-        cmds.deformerWeights(source_filename, im=True, method="index", deformer=duplicated_source_skincluster, path=temp_dir)
+        _restore_weights(duplicated_source, _backup_weights(source))
         _export_weight(duplicated_source_skincluster, world_source_filename, temp_dir)
 
         for target in targets:
@@ -1356,8 +1348,9 @@ def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=
             try:
                 duplicated_skincluster = cmds.skinCluster(*influences, duplicated, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
+                # import は Python の予約語なのでショートネームで指定する
                 cmds.deformerWeights(world_source_filename, im=True, method="bilinear", deformer=duplicated_skincluster, path=temp_dir)
-                _export_weight(duplicated_skincluster, duplicated_filename, temp_dir)
+                transferred = _backup_weights(duplicated)
 
             finally:
                 cmds.delete(duplicated)
@@ -1379,15 +1372,11 @@ def transfer_weight(source, targets, vertex_indices_by_target=None, apply_ratio=
                 else:
                     target_skincluster = cmds.skinCluster(*influences, target, toSelectedBones=True, maximumInfluences=max_influence, obeyMaxInfluences=False)[0]
 
-                # deformerWeights のインポートは Undo してもウェイトが元に戻らない
+                # API で書き込んだウェイトは Undo で元に戻らない
                 _snapshot_weights(target, target_skincluster)
 
-                cmds.deformerWeights(duplicated_filename, im=True, method="index", deformer=target_skincluster, path=temp_dir)
-                _clear_weights_except(target, target_skincluster, influences)
-                cmds.skinCluster(target_skincluster, e=True, forceNormalizeWeights=True)
-
-                if apply_ratio < 1.0 and not is_new_bind:
-                    _restore_weights(target, backup, vertex_indices, 1.0 - apply_ratio)
+                vertex_count = cmds.polyEvaluate(target, vertex=True)
+                _write_transferred_weights(target, list(range(vertex_count)), transferred, 1.0 if is_new_bind else apply_ratio)
 
                 _snapshot_weights(target, target_skincluster)
 
