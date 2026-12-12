@@ -47,6 +47,7 @@ class NN_ToolWindow(object):
         "nntexture",
         "nnline",
         "nnweighteditor",
+        "nnoutliner",
         ]
 
     def __init__(self):
@@ -91,6 +92,7 @@ class NN_ToolWindow(object):
                 ui.button(label="Mirror", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onMirror)
                 ui.button(label="UV", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onUV)
                 ui.button(label="Camera", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCamera)
+                ui.button(label="Outliner", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onOutliner)
 
             with ui.row_layout():
                 ui.header(label="Align:")
@@ -166,6 +168,14 @@ class NN_ToolWindow(object):
         import nncamera.core
         self._reset_window_pref(nncamera.core)
         nncamera.core.main()
+        if not ui.is_shift():
+            cmds.deleteUI(self.window, window=True)
+
+    def onOutliner(self, *args):
+        """"""
+        import nnoutliner.core
+        self._reset_window_pref(nnoutliner.core)
+        nnoutliner.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
 
