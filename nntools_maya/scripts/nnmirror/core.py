@@ -20,6 +20,7 @@ import nnutil.ui as ui
 import plugin_util.snapshotState as ss
 
 from .fast_weight import FastWeightFile
+from . import label_editor
 
 
 window_name = "NN_Mirror"
@@ -1593,6 +1594,7 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label='')
+                ui.button(label='Label Editor', c=self.onLabelEditor)
                 ui.button(label='copyWeightOp', c=self.onCopyWeightOp)
 
             ui.separator(width=separator_width)
@@ -2329,6 +2331,9 @@ class NN_ToolWindow(object):
     def onEditorSIWE(self, *args):
         import siweighteditor.siweighteditor
         siweighteditor.siweighteditor.Option()
+
+    def onLabelEditor(self, *args):
+        label_editor.main()
 
     def onCopyWeightOp(self, *args):
         mel.eval("CopySkinWeightsOptions")
