@@ -154,6 +154,139 @@ def cut_half(axis=0, delete_positive=True):
         cmds.bakePartialHistory(obj, prePostDeformers=True)
 
 
+# joint.side の値
+JOINT_SIDE_LEFT = 1
+JOINT_SIDE_RIGHT = 2
+
+# joint.type の Other
+JOINT_TYPE_OTHER = 18
+
+
+def _get_joint_label(joint):
+    """ジョイントのラベルを、対向ジョイントとの照合に使う値で返す
+
+    Args:
+        joint (str): ジョイント
+
+    Returns:
+        tuple[int, int, str]: side, type, otherType (type が Other 以外なら空文字)
+    """
+    side = cmds.getAttr(joint + ".side")
+    joint_type = cmds.getAttr(joint + ".type")
+
+    if joint_type == JOINT_TYPE_OTHER:
+        return side, joint_type, cmds.getAttr(joint + ".otherType")
+
+    return side, joint_type, ""
+
+
+def _get_weighted_influences(obj, skincluster, components):
+    """コンポーネントの頂点に 0 より大きいウェイトを持つインフルエンスを返す
+
+    Args:
+        obj (str): skinCluster を持つメッシュ
+        skincluster (str): obj の skinCluster
+        components (list[str]): obj のコンポーネント
+
+    Returns:
+        list[str]: インフルエンスのフルパス
+    """
+    vertices = cmds.ls(cmds.polyListComponentConversion(components, toVertex=True), flatten=True)
+    indices = [int(re.search(r'\.vtx\[(\d+)\]$', vtx).group(1)) for vtx in vertices]
+
+    slist = om.MSelectionList()
+    slist.add(obj)
+    slist.add(skincluster)
+    dag_path = slist.getDagPath(0)
+    fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(indices)
+    weights, influence_count = fn_skin.getWeights(dag_path, vtx_comp)
+
+    influences = [dp.fullPathName() for dp in fn_skin.influenceObjects()]
+    weighted = set()
+
+    for i, weight in enumerate(weights):
+        if weight > 0:
+            weighted.add(i % influence_count)
+
+    return [influences[i] for i in sorted(weighted)]
+
+
+def confirm_label_mirror():
+    """Label でのウェイトミラーの前に、選択の Left/Right インフルエンスすべてに対向ラベルのインフルエンスがあるか調べる
+
+    頂点などのコンポーネント選択ならその頂点にウェイトを持つインフルエンス、オブジェクト選択なら skinCluster の全インフルエンスを調べる。
+    対向ジョイントは同じ skinCluster のインフルエンスから、side が逆で type (Other なら otherType) が同じものを探す。
+    見つからないものがあれば、そのジョイント名を示して続行・ジョイントを選択・中止を選ばせる。ジョイントを選択した場合はミラーしない。
+
+    Returns:
+        bool: ミラーを実行してよければ True
+    """
+    # オブジェクトごとに、選択されたコンポーネントをまとめる。オブジェクト自体が選択されていれば None
+    components_by_object = {}
+
+    for item in cmds.ls(selection=True, long=True):
+        node = item.split('.')[0]
+
+        if not cmds.ls(cmds.listHistory(node), type="skinCluster"):
+            continue
+
+        if '.' not in item:
+            components_by_object[node] = None
+
+        elif components_by_object.get(node, []) is not None:
+            components_by_object.setdefault(node, []).append(item)
+
+    # 対向ラベルが見つからないジョイントのフルパス。メッセージでは Right を先に並べる
+    missing_joints = {JOINT_SIDE_RIGHT: [], JOINT_SIDE_LEFT: []}
+
+    for obj, components in components_by_object.items():
+        skincluster = cmds.ls(cmds.listHistory(obj), type="skinCluster")[0]
+        all_influences = cmds.ls(cmds.skinCluster(skincluster, q=True, influence=True), long=True)
+
+        if components is None:
+            targets = all_influences
+
+        else:
+            targets = _get_weighted_influences(obj, skincluster, components)
+
+        labels = {inf: _get_joint_label(inf) for inf in all_influences if cmds.objectType(inf, isAType="joint")}
+        existing_labels = set(labels.values())
+
+        for inf in targets:
+            if inf not in labels:
+                continue
+
+            side, joint_type, other_type = labels[inf]
+
+            if side not in missing_joints:
+                continue
+
+            opposite_side = JOINT_SIDE_LEFT if side == JOINT_SIDE_RIGHT else JOINT_SIDE_RIGHT
+
+            if (opposite_side, joint_type, other_type) not in existing_labels and inf not in missing_joints[side]:
+                missing_joints[side].append(inf)
+
+    missing = missing_joints[JOINT_SIDE_RIGHT] + missing_joints[JOINT_SIDE_LEFT]
+
+    if not missing:
+        return True
+
+    proceed = "続行"
+    select_joints = "ジョイントを選択"
+    cancel = "中止"
+    message = "対向ラベルが見つからないジョイントがあります。\n" + "\n".join(cmds.ls(missing))
+    result = cmds.confirmDialog(title="Mirror Weight", message=message, button=[proceed, select_joints, cancel], defaultButton=cancel, cancelButton=cancel, dismissString=cancel)
+
+    if result == select_joints:
+        cmds.select(missing, replace=True)
+
+    return result == proceed
+
+
 def export_weight(objects=None, specified_name=None):
     """ウェイトをXMLでエクスポートする
 
@@ -1456,7 +1589,7 @@ class NN_ToolWindow(object):
                 ui.button(label='Y-', c=self.onMirrorWeightYNega, bgc=ui.color_y)
                 ui.button(label='Z+', c=self.onMirrorWeightZPosi, bgc=ui.color_z)
                 ui.button(label='Z-', c=self.onMirrorWeightZNega, bgc=ui.color_z)
-                self.cb_label_mirror = ui.check_box(label="Label", v=False)
+                self.cb_label_mirror = ui.check_box(label="Label", v=True)
 
             with ui.row_layout():
                 ui.header(label='')
@@ -1742,26 +1875,50 @@ class NN_ToolWindow(object):
 
     def onMirrorWeightXPosi(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
-        cmds.copySkinWeights(mirrorMode="YZ", mirrorInverse=True, surfaceAssociation="closestPoint", influenceAssociation=method)
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
+        cmds.copySkinWeights(mirrorMode="YZ", mirrorInverse=True,surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightXNega(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
         cmds.copySkinWeights(mirrorMode="YZ", surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightYPosi(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
-        cmds.copySkinWeights(mirrorMode="XZ", mirrorInverse=True, surfaceAssociation="closestPoint", influenceAssociation=method)
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
+        cmds.copySkinWeights(mirrorMode="XZ", mirrorInverse=True,surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightYNega(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
         cmds.copySkinWeights(mirrorMode="XZ", surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightZPosi(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
-        cmds.copySkinWeights(mirrorMode="XY", mirrorInverse=True, surfaceAssociation="closestPoint", influenceAssociation=method)
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
+        cmds.copySkinWeights(mirrorMode="XY", mirrorInverse=True,surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightZNega(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"
+
+        if method == "label" and not confirm_label_mirror():
+            return
+
         cmds.copySkinWeights(mirrorMode="XY", surfaceAssociation="closestPoint", influenceAssociation=method)
 
     def onMirrorWeightOp(self, *args):
