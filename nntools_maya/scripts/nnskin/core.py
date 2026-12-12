@@ -1093,24 +1093,14 @@ class NN_ToolWindow(object):
 
     def on_smooth(self, *args):
         """ウェイトのスムージング"""
+        targets = ui.get_value(self.eb_smooth_target).split()
         protect_zero = ui.get_value(self.cb_protect_zero)
         protect_one = ui.get_value(self.cb_protect_one)
-        distance_weighted = True
-        smooth_targets_text = ui.get_value(self.eb_smooth_target)
-        average_targets = smooth_targets_text.split(" ") if smooth_targets_text else None
-        normalize_targets = None
-        blend_alpha = ui.get_value(self.eb_smooth_blend)
+        alpha = ui.get_value(self.eb_smooth_blend)
         iterate = ui.get_value(self.eb_iterate)
 
         for _ in range(iterate):
-            nnskin.smooth_weights.smooth_weights(
-                protect_zero=protect_zero,
-                protect_one=protect_one,
-                distance_weighted=distance_weighted,
-                average_targets=average_targets,
-                normalize_targets=normalize_targets,
-                blend_alpha=blend_alpha
-                )
+            nnskin.smooth_weights.smooth_weights(targets, protect_zero=protect_zero, protect_one=protect_one, alpha=alpha)
 
     def on_set_ring_source(self, *args):
         """Ring Paste のソースとなる頂点を保存する"""
