@@ -36,3 +36,30 @@ def snapshot_state(*args, **kwargs):
         weight (bool, option): True でウェイトを保存する
     """
     return SnapshotStateWith(*args, **kwargs)
+
+
+# undoableSetWeights に渡すデータ。大量のウェイトをコマンドの引数で渡すと遅いのでモジュールに置く
+pending_set_weights = None
+
+
+def set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights):
+    """指定した頂点のウェイトを正規化せずに設定する。Undo/Redo 時はその頂点の分だけを書き戻す。
+
+    snapshot_state と違ってメッシュ全体のウェイトを保存しないので、メッシュが大きくても遅くならない。
+
+    Args:
+        dp_obj (om.MDagPath): メッシュのシェイプの DAG パス
+        fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
+        vtx_comp (om.MObject): 設定する頂点のコンポーネント
+        influence_indices (om.MIntArray): インフルエンスの influenceObjects() での並び順の番号。weights の列の順
+        weights (om.MDoubleArray): 頂点ごとに influence_indices の順で並べたウェイト
+    """
+    global pending_set_weights
+
+    pending_set_weights = (dp_obj, fn_skin, vtx_comp, influence_indices, weights)
+
+    try:
+        cmds.undoableSetWeights()
+
+    finally:
+        pending_set_weights = None

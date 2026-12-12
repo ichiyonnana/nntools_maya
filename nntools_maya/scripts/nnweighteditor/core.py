@@ -719,21 +719,20 @@ def zero_weights_on_unselected_vertices(influences):
     return found
 
 
-def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable=True):
-    """ウェイトを正規化せずにそのまま設定する. snapshotState で Undo できるようにする.
+def _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable=True):
+    """ウェイトを正規化せずにそのまま設定する. snapshotState プラグインの undoableSetWeights で Undo できるようにする.
 
     ウェイトはこのモジュールで正規化済みなので、skinCluster の正規化が Interactive でも設定の間だけ None にする。
     Interactive のままだと浮動小数点の誤差で合計がわずかに 1.0 からずれただけで Maya が正規化し直して警告を出す。
 
     Args:
-        obj (str): skinCluster を持つメッシュのトランスフォーム
         dp_obj (om.MDagPath): メッシュのシェイプの DAG パス
         fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
         vtx_comp (om.MObject): 設定する頂点のコンポーネント
         influence_indices (om.MIntArray): インフルエンスの influenceObjects() での並び順の番号。weights の列の順。
             setWeights は論理インデックスではなくこの番号を受け取るので、論理インデックスが連続していない skinCluster では両者が食い違う
         weights (list[float]): 頂点ごとに influence_indices の順で並べたウェイト
-        undoable (bool, optional): False なら snapshotState を使わず、Undo できない書き込みにする. Defaults to True.
+        undoable (bool, optional): False なら undoableSetWeights を使わず、Undo できない書き込みにする. Defaults to True.
     """
     normalize_attr = fn_skin.name() + ".normalizeWeights"
     normalize_mode = cmds.getAttr(normalize_attr)
@@ -742,8 +741,7 @@ def _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights, und
         cmds.setAttr(normalize_attr, 0)
 
     if undoable:
-        with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
-            fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
+        ss.set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, om.MDoubleArray(weights))
     else:
         fn_skin.setWeights(dp_obj, vtx_comp, influence_indices, om.MDoubleArray(weights), normalize=False)
 
@@ -1077,7 +1075,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     influence_indices = om.MIntArray(range(len(influence_dps)))
 
-    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable)
+    _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable)
 
     return limited, undistributed
 
@@ -1106,7 +1104,7 @@ def _modify_vertex_weights(obj, vertex_indices, modify):
 
     influence_indices = om.MIntArray(range(len(influence_dps)))
 
-    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
+    _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
 def _normalize_row(row, locked_columns):
@@ -1205,7 +1203,7 @@ def move_weights(obj, vertex_indices, pairs):
 
     influence_indices = om.MIntArray(range(len(influence_dps)))
 
-    _set_weights(obj, dp_obj, fn_skin, vtx_comp, influence_indices, weights)
+    _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights)
 
 
 def _export_weight(skincluster, filename, dir):
