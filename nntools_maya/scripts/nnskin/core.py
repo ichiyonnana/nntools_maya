@@ -75,11 +75,11 @@ def curve_function(x, mode, formula=None):
         return 0.5 - 0.5 * math.cos(math.pi * x)
 
     if mode == "formula":
-        def f(x):
+        def f(u):
             variables = {
-                "x": x,
-                "xi": 1.0-x,
-                't': x * math.pi * 2,
+                "u": u,
+                "ui": 1.0-u,
+                't': u * math.pi * 2,
                 'sin': math.sin,
                 'cos': math.cos,
                 'tan': math.tan,
@@ -111,6 +111,45 @@ def curve_function(x, mode, formula=None):
         raise ValueError(f"不明なモード: {mode}")
 
 
+def is_reversed_by_influence_axis(vts, start_point, end_point):
+    """
+    vts がウェイト (0 より大きい) を持つインフルエンスのワールドの X 軸方向の平均で、始点と終点が逆かどうかを判定する
+    軸の平均の向きに進む方を終点とする
+
+    Args:
+        vts (list[str]): インフルエンスを集める頂点を表すコンポーネント文字列のリスト
+        start_point (list[float, float, float]): 始点の座標
+        end_point (list[float, float, float]): 終点の座標
+
+    Returns:
+        bool: 始点と終点を入れ替えるべきなら True。軸の平均が 0 か、始点と終点を結ぶ直線が軸と垂直で判定できない場合は None
+    """
+    eps = 1e-6
+
+    influences = set()
+
+    for vtx in vts:
+        influences |= {influence for influence, weight in get_vtx_weight(vtx).items() if weight > 0}
+
+    axis = om.MVector()
+
+    for influence in influences:
+        matrix = cmds.xform(influence, query=True, matrix=True, worldSpace=True)
+        axis += om.MVector(matrix[0:3]).normal()
+
+    direction = om.MPoint(end_point) - om.MPoint(start_point)
+
+    if axis.length() < eps or direction.length() < eps:
+        return None
+
+    dot = axis.normal() * direction.normal()
+
+    if abs(dot) < eps:
+        return None
+
+    return dot < 0
+
+
 def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", formula=None, use_orig=False):
     """
     指定した代表点のウェイトと座標で指定した対象頂点のウェイトをリニアにする
@@ -122,6 +161,7 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
     end_vts_points:
         複数代表点の座標をリストでまとめたもの
         [[x,y,z], [x,y,z], ...]
+        [0] を始点 (u=0)、[1] を終点 (u=1) とする
     use_orig:
         True なら操作対象頂点の座標を Orig シェイプの同じ頂点 ID の頂点から取る
     """
@@ -145,17 +185,16 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
 
         # 操作対象の頂点に一番近い直線上の座標を求める
         # この点が代表点間の線分範囲外なら値は近い方の代表点のウェイトで飽和させる (ウェイトの性質上外延はしたくない)
-        ratio0 = 1  # end_vts_weights[0] の割合
         nearest_point = nu.nearest_point_on_line(end_vts_points[0], end_vts_points[1], point)
         d0 = nu.distance(nearest_point, end_vts_points[0])
         d1 = nu.distance(nearest_point, end_vts_points[1])
         if d0 > total_distance or d1 > total_distance:
             if d0 < d1:
-                ratio = 1
-            else:
                 ratio = 0
+            else:
+                ratio = 1
         else:
-            u = 1 - d0 / total_distance
+            u = d0 / total_distance
             ratio = curve_function(u, mode=mode, formula=formula)
 
         # 最終的に頂点に適用するウェイト
@@ -165,7 +204,7 @@ def _linearize_weight(target, end_vts_weights, end_vts_points, mode="linear", fo
         for influence in end_vts_weights[0].keys():
             if influence not in interior_division_weight:
                 interior_division_weight[influence] = 0
-            interior_division_weight[influence] = end_vts_weights[0][influence] * ratio + end_vts_weights[1][influence] * (1 - ratio)
+            interior_division_weight[influence] = end_vts_weights[0][influence] * (1 - ratio) + end_vts_weights[1][influence] * ratio
 
         # 頂点に内分したウェイトを適用
         weight_list = [(i, w) for i, w in interior_division_weight.items()]
@@ -188,6 +227,18 @@ def linearize_weight_with_farthest_points(mode, formula, use_orig=False):
 
     # 最も離れた2点を代表点にする
     end_indices = max(itertools.combinations(range(len(vts)), 2), key=lambda pair: nu.distance(points[pair[0]], points[pair[1]]))
+
+    # Linear と Cosine は始点と終点を入れ替えても結果が同じなので、向きを決めるのは Formula のときだけ
+    if mode == "formula":
+        is_reversed = is_reversed_by_influence_axis(vts, points[end_indices[0]], points[end_indices[1]])
+
+        if is_reversed is None:
+            cmds.warning("インフルエンスの X 軸方向から始点と終点を決められません")
+
+            return
+
+        if is_reversed:
+            end_indices = end_indices[::-1]
 
     # 代表点のウェイトリストと座標リスト
     end_vts_weights = [get_vtx_weight(vts[i]) for i in end_indices]
@@ -235,6 +286,19 @@ def linearize_weight_end_to_end(mode, formula=None, use_orig=False):
     if points is None:
         return
 
+    # Linear と Cosine は始点と終点を入れ替えても結果が同じなので、向きを決めるのは Formula のときだけ
+    if mode == "formula":
+        is_reversed = is_reversed_by_influence_axis(vts, points[0], points[-1])
+
+        if is_reversed is None:
+            cmds.warning("インフルエンスの X 軸方向から始点と終点を決められません")
+
+            return
+
+        if is_reversed:
+            sorted_vts.reverse()
+            points.reverse()
+
     # 先頭頂点から各頂点までの道のり
     lengths = [nu.distance(points[i], points[i + 1]) for i in range(len(points) - 1)]
     path_lengths = [0.0] + list(itertools.accumulate(lengths))
@@ -244,8 +308,8 @@ def linearize_weight_end_to_end(mode, formula=None, use_orig=False):
     sc = get_skincluster(sorted_vts[0])
 
     for vtx, path_length in zip(sorted_vts, path_lengths):
-        ratio = curve_function(1 - path_length / total_length, mode=mode, formula=formula)
-        weight_list = [(i, end_vts_weights[0][i] * ratio + end_vts_weights[1][i] * (1 - ratio)) for i in end_vts_weights[0]]
+        ratio = curve_function(path_length / total_length, mode=mode, formula=formula)
+        weight_list = [(i, end_vts_weights[0][i] * (1 - ratio) + end_vts_weights[1][i] * ratio) for i in end_vts_weights[0]]
         cmds.skinPercent(sc, vtx, transformValue=weight_list)
 
 
@@ -405,11 +469,9 @@ def linearize_weight_with_specified_points(mode, formula=None, use_orig=False):
     selections = cmds.ls(selection=True, flatten=True)
     vts = conv_to_vtx(selections)
 
-    # 最も離れた2点を代表点にする
-    end_vts = nu.get_most_distant_vts(vts)
-
     # 代表点のウェイトリストと座標リスト
-    _linearize_weight(vts, specified_end_vts_weights, specified_end_vts_points, mode=mode, formula=formula, use_orig=use_orig)
+    # 登録リストは新しい順なので、先に登録した点が始点になるよう逆順にして渡す
+    _linearize_weight(vts, specified_end_vts_weights[::-1], specified_end_vts_points[::-1], mode=mode, formula=formula, use_orig=use_orig)
 
 
 # ウェイトのコピー元になる代理頂点
@@ -850,8 +912,8 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label="Formula")
-                ui.text(label="f(x) = ", width=ui.width(1.5))
-                self.eb_formula = ui.eb_text(text="", width=ui.width(5.5))
+                ui.text(label="f(u) = ", width=ui.width(1.5))
+                self.eb_formula = ui.eb_text(text="", width=ui.width(5.5), annotation="u: 代表2点間の位置 [0.0, 1.0]\nui: 1.0 - u\nt: u * 2π\npi: π\n関数: sin, cos, tan, asin, acos, atan, sqrt")
 
             with ui.row_layout():
                 ui.header(label="Smooth")
