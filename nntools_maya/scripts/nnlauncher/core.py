@@ -3,9 +3,6 @@
 """
 import sys
 
-if sys.version_info.major >= 3:
-    import importlib
-
 import maya.cmds as cmds
 
 import nnutil.core as nu
@@ -111,9 +108,9 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label="Etc:")
+                ui.button(label="Weight", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onWeightEditor)
                 ui.button(label="Skin", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSKin)
                 ui.button(label="Subdiv", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSubdiv)
-                ui.button(label="Weight", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onWeightEditor)
                 ui.button(label="Transform", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onTransform)
 
             with ui.row_layout():
@@ -320,12 +317,17 @@ class NN_ToolWindow(object):
         """全ての NNTools ダイアログを閉じる"""
         for module_name in self.all_modules:
             try:
-                module = __import__(module_name)
+                # Reload All で sys.modules から消えた後はパッケージだけでは core が属性に無いので、core まで import する
+                module = __import__(module_name + ".core")
             except ImportError as e:
                 cmds.warning("%s を読み込めません: %s" % (module_name, e))
                 continue
 
             try:
+                # ランチャー自身は Shift の有無に従って最後に閉じる
+                if module.core.window_name == self.window:
+                    continue
+
                 if cmds.window(module.core.window_name, exists=True):
                     cmds.deleteUI(module.core.window_name, window=True)
             except Exception as e:
@@ -337,23 +339,17 @@ class NN_ToolWindow(object):
                 cmds.deleteUI(self.window, window=True)
 
     def onReloadAll(self, *args):
-        """全ての NNTools のモジュールをリロードする"""
-        for module_name in self.all_modules:
-            print("reload %s" % module_name)
-            try:
-                module = __import__(module_name)
-            except ImportError as e:
-                cmds.warning("%s を読み込めません: %s" % (module_name, e))
-                continue
+        """全ての NNTools のモジュールをリロードする
 
-            if sys.version_info.major >= 3:
-                if hasattr(module, "core"):
-                    importlib.reload(module.core)
-                else:
-                    print("%s has no attribute 'core'" % module_name)
+        パッケージとそのサブモジュールを sys.modules から削除し、次回の import で読み直させる。
+        各モジュール内で import しているモジュールも含めて更新するため、reload ではなく削除する。
+        """
+        packages = self.all_modules + ["nnutil", "nnmisc"]
 
-            else:
-                reload(module.core)
+        for module_name in list(sys.modules):
+            if any(module_name == p or module_name.startswith(p + ".") for p in packages):
+                print("reload %s" % module_name)
+                del sys.modules[module_name]
 
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)

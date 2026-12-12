@@ -246,8 +246,6 @@ def get_window():
 
 
 class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
-    singleton_instance = None
-
     def __init__(self, parent=None):
         super(NN_ToolWindow, self).__init__(parent=parent)
         self.settings = QSettings("NNTools", window_name)
@@ -262,6 +260,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.cached_size = 0.1  # ブラシサイズ変更開始時のブラシサイズ
 
         # UI の初期化
+        # cmds.window と cmds.deleteUI から window_name で引けるようにする
+        self.setObjectName(window_name)
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
         self.setWindowTitle(window_name)
 
@@ -285,9 +285,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
     def create(self):
         """ウィンドウの作成と表示"""
-        if NN_ToolWindow.singleton_instance:
-            NN_ToolWindow.singleton_instance.close()
-
         self.layout()
         self.setFixedSize(self.sizeHint())  # コントロール配置後に推奨最小サイズでウィンドウサイズ固定
 
@@ -296,7 +293,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             self.restoreGeometry(self.settings.value("geometry"))
 
         self.show()
-        NN_ToolWindow.singleton_instance = self
 
     def layout(self):
         # Maya の UI スケール設定
@@ -1532,6 +1528,10 @@ def maya_main_window():
 
 
 def main():
+    # リロード後もクラス変数ではなく名前で既存のウィンドウを見つけられるよう cmds で閉じる
+    if cmds.window(window_name, exists=True):
+        cmds.deleteUI(window_name, window=True)
+
     window = NN_ToolWindow(parent=maya_main_window())
     window.create()
 
