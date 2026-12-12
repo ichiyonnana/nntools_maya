@@ -203,9 +203,9 @@ def export_weight(objects=None, specified_name=None):
 
         # エクスポート
         if nu.is_format_option_supported():
-            cmd = 'deformerWeights -export -vc -deformer "%(skincluster)s" -format "XML" -path "%(dir)s" "%(filename)s.xml"' % locals()
+            cmd = 'deformerWeights -export -vc -weightPrecision 5 -weightTolerance 0.0000001 -deformer "%(skincluster)s" -format "XML" -path "%(dir)s" "%(filename)s.xml"' % locals()
         else:
-            cmd = 'deformerWeights -export -vc -deformer %(skincluster)s -path "%(dir)s" "%(filename)s.xml"' % locals()
+            cmd = 'deformerWeights -export -vc -weightPrecision 5 -weightTolerance 0.0000001 -deformer %(skincluster)s -path "%(dir)s" "%(filename)s.xml"' % locals()
 
         try:
             mel.eval(cmd)

@@ -992,15 +992,17 @@ def move_weights(obj, vertex_indices, pairs):
 def _export_weight(skincluster, filename, dir):
     """skinCluster のウェイトを頂点の接続情報付きで XML にエクスポートする
 
+    ウェイトは小数点以下 5 桁で書き出し、0.001 未満の微小なウェイトも省かない。
+
     Args:
         skincluster (str): エクスポートする skinCluster
         filename (str): ウェイトファイル名
         dir (str): ウェイトファイルのディレクトリ
     """
     if nu.is_format_option_supported():
-        cmds.deformerWeights(filename, export=True, vertexConnections=True, deformer=skincluster, format="XML", path=dir)
+        cmds.deformerWeights(filename, export=True, vertexConnections=True, weightPrecision=5, weightTolerance=0.0000001, deformer=skincluster, format="XML", path=dir)
     else:
-        cmds.deformerWeights(filename, export=True, vertexConnections=True, deformer=skincluster, path=dir)
+        cmds.deformerWeights(filename, export=True, vertexConnections=True, weightPrecision=5, weightTolerance=0.0000001, deformer=skincluster, path=dir)
 
 
 def _duplicate_to_world(obj):
