@@ -475,6 +475,21 @@ def get_average_weights(obj, vertex_indices=None):
     weights = list(weights)
     influences = [dp.partialPathName() for dp in fn_skin.influenceObjects()]
 
+    return _average_weights(influences, weights, vertex_count)
+
+
+def _average_weights(influences, weights, vertex_count):
+    """頂点ごとに並べたウェイトから、インフルエンスごとの平均値と全頂点のウェイトが一致しているかを求める
+
+    Args:
+        influences (list[str]): influenceObjects() の順のインフルエンス名
+        weights (list[float]): 頂点ごとに influences の順で並べたウェイト
+        vertex_count (int): 頂点数。1 以上
+
+    Returns:
+        list[tuple[str, float, bool]]: get_average_weights の返り値と同じ
+    """
+    influence_count = len(influences)
     result = []
 
     for i, influence in enumerate(influences):
@@ -482,6 +497,51 @@ def get_average_weights(obj, vertex_indices=None):
         result.append((influence, sum(column) / vertex_count, max(column) - min(column) <= UNIFORM_TOLERANCE))
 
     return result
+
+
+def get_average_weights_from_edited(obj, vertex_indices, edited):
+    """edit_weights が書き込んだウェイトから get_average_weights と同じ値を求める. シーンからウェイトを読み直さない
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 平均を取る頂点のインデックス。None なら全頂点
+        edited (tuple[str, list[str], list[int], list[float]]): edit_weights の返り値の書き込んだウェイト
+
+    Returns:
+        list[tuple[str, float, bool]]: get_average_weights の返り値と同じ。
+            edited が別のオブジェクトのものか、平均を取る頂点に書き込んでいない頂点があれば None
+    """
+    edited_obj, influences, edited_vertices, weights = edited
+
+    if edited_obj != obj:
+
+        return None
+
+    if vertex_indices is None:
+        vertex_indices = range(cmds.polyEvaluate(obj, vertex=True))
+
+    if not vertex_indices:
+
+        return []
+
+    # 選択頂点だけを編集した場合は、平均を取る頂点と同じ並びなのでそのまま使う
+    if list(vertex_indices) != list(edited_vertices):
+        influence_count = len(influences)
+        position_by_vertex = {v: i for i, v in enumerate(edited_vertices)}
+
+        if any(v not in position_by_vertex for v in vertex_indices):
+
+            return None
+
+        rows = []
+
+        for v in vertex_indices:
+            start = position_by_vertex[v] * influence_count
+            rows.extend(weights[start:start + influence_count])
+
+        weights = rows
+
+    return _average_weights(influences, weights, len(vertex_indices))
 
 
 def get_influenced_vertices(obj, influences):
@@ -960,7 +1020,10 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         undoable (bool, optional): False なら Undo できない書き込みにする. Defaults to True.
 
     Returns:
-        tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
+        tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True,
+            複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True,
+            書き込んだウェイト (obj, influenceObjects() の順のインフルエンス名, vertex_indices, 頂点ごとにインフルエンスの順で並べたウェイト))。
+            何も書き込まなければ書き込んだウェイトは None
     """
     skincluster = _get_skincluster(obj)
     influence_paths = [path for path in cmds.ls(influences, long=True) if not is_influence_locked(path)]
@@ -974,7 +1037,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     if not influence_paths:
 
-        return False, False
+        return False, False, None
 
     missing = [path for path in influence_paths if path not in bound_paths]
 
@@ -1010,23 +1073,35 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
-            other_sum = sum(row[c] for c in other_columns)
-            available = 1.0 - sum(row[c] for c in locked_columns)
+            other_sum = sum(map(row.__getitem__, other_columns))
+            available = 1.0 - sum(map(row.__getitem__, locked_columns))
 
             # ロックされたウェイトだけで 1.0 に達していれば配分できる分が無い
             if available <= 0.0:
                 continue
 
+            # 列ごとに編集対象かロックかを判定するより、全列をまとめて作ってから編集対象とロックの列を上書きする方が速い
             if target_sum >= available or other_sum == 0.0:
                 # 編集対象以外に配分できないので編集対象だけで残りを埋める
                 if target_sum == 0.0:
                     continue
 
                 scale = available / target_sum
-                row = [new_values[c] * scale if c in new_values else row[c] if c in locked_columns else 0.0 for c in range(influence_count)]
+                new_row = [0.0] * influence_count
+
+                for c, new_value in new_values.items():
+                    new_row[c] = new_value * scale
             else:
                 scale = (available - target_sum) / other_sum
-                row = [new_values[c] if c in new_values else row[c] if c in locked_columns else row[c] * scale for c in range(influence_count)]
+                new_row = [w * scale for w in row]
+
+                for c, new_value in new_values.items():
+                    new_row[c] = new_value
+
+            for c in locked_columns:
+                new_row[c] = row[c]
+
+            row = new_row
 
         elif uses_partners:
             skipped_count = 0
@@ -1077,7 +1152,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable)
 
-    return limited, undistributed
+    return limited, undistributed, (obj, [dp.partialPathName() for dp in influence_dps], vertex_indices, weights)
 
 
 def _modify_vertex_weights(obj, vertex_indices, modify):
@@ -2815,7 +2890,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         cmds.scriptJob(event=["SelectionChanged", self.update_table], parent=window_name)
         self.update_table()
 
-    def update_table(self, *args):
+    def update_table(self, *args, selection=None, edited_weights=None):
         """選択に合わせてスプレッドシートにインフルエンスとウェイトの平均値を表示する.
 
         並び順とゼロの非表示は UI のラジオボタンとチェックボックスに従う。
@@ -2837,9 +2912,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
+            selection (tuple[str, list[int]], optional): 取得済みの get_selected_object_and_vertices の返り値。省略時は選択を取得する. Defaults to None.
+            edited_weights (tuple[str, list[str], list[int], list[float]], optional): 直前の edit_weights の返り値の書き込んだウェイト。
+                平均を取る頂点をすべて含んでいれば、シーンから読み直さずにこれから平均を求める. Defaults to None.
         """
         selected_influences = set(influence for influence, _ in self.selected_cells)
-        obj, vertex_indices = get_selected_object_and_vertices()
+        obj, vertex_indices = selection if selection is not None else get_selected_object_and_vertices()
         selected_joints = []
 
         if self.cb_lock_table.isChecked() and self.table_object is not None:
@@ -2880,15 +2958,26 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        self.update_table_rows()
+        self.update_table_rows(edited_weights)
         self.update_weight_monitor()
 
-    def update_table_rows(self):
-        """表示しているオブジェクトの現在のウェイトでスプレッドシートの行を作り直す. シーンは変更しない."""
+    def update_table_rows(self, edited_weights=None):
+        """表示しているオブジェクトの現在のウェイトでスプレッドシートの行を作り直す. シーンは変更しない.
+
+        Args:
+            edited_weights (tuple[str, list[str], list[int], list[float]], optional): 直前の edit_weights の返り値の書き込んだウェイト。
+                平均を取る頂点をすべて含んでいれば、シーンから読み直さずにこれから平均を求める. Defaults to None.
+        """
         self.is_weight_update_pending = False
         selected_influences = set(influence for influence, _ in self.selected_cells)
         obj = self.table_object
-        average_weights = get_average_weights(obj, self.table_vertex_indices)
+        average_weights = None
+
+        if edited_weights is not None:
+            average_weights = get_average_weights_from_edited(obj, self.table_vertex_indices, edited_weights)
+
+        if average_weights is None:
+            average_weights = get_average_weights(obj, self.table_vertex_indices)
         weight_by_name = {influence: weight for influence, weight, _ in average_weights}
         self.average_weight_by_name = dict(weight_by_name)
         uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
@@ -3861,7 +3950,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             value (float): 設定・加算する値
             influences (list[str]): 編集するインフルエンス名
         """
-        obj, vertex_indices = get_selected_object_and_vertices()
+        selection = get_selected_object_and_vertices()
+        obj, vertex_indices = selection
 
         if obj is None or not is_skinned_mesh(obj):
             self.update_table()
@@ -3895,9 +3985,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         if soft_weights and selected_vertices:
             vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
 
-        limited, undistributed = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
+        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
         self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint)
-        self.update_table()
+        self.update_table(selection=selection, edited_weights=edited_weights)
 
     def warn_edit_result(self, limited, undistributed, normalize_mode, normalize_joint):
         """edit_weights で編集しきれなかった頂点があれば警告を出す.
@@ -3953,7 +4043,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             undoable (bool): False なら Undo できない書き込みにする
 
         Returns:
-            tuple[bool, bool]: edit_weights の返り値
+            tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: edit_weights の返り値
         """
         self.disable_normalization_if_needed(obj)
         normalize_mode = self.get_normalize_mode()
@@ -3979,7 +4069,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         with _without_undo():
             _restore_weights(obj, base_weights, vertex_indices)
 
-        limited, undistributed = self.apply_levels(obj, vertex_indices, influences, levels, base_weights, True)
+        limited, undistributed, _ = self.apply_levels(obj, vertex_indices, influences, levels, base_weights, True)
         self.warn_edit_result(limited, undistributed, self.get_normalize_mode(), self.le_normalize_joint.text().strip())
         self.update_table()
 
