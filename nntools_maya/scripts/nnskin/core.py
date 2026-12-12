@@ -80,6 +80,7 @@ def curve_function(x, mode, formula=None):
                 "u": u,
                 "ui": 1.0-u,
                 't': u * math.pi * 2,
+                'ti': (1.0-u) * math.pi * 2,
                 'sin': math.sin,
                 'cos': math.cos,
                 'tan': math.tan,
@@ -913,7 +914,7 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="Formula")
                 ui.text(label="f(u) = ", width=ui.width(1.5))
-                self.eb_formula = ui.eb_text(text="", width=ui.width(5.5), annotation="u: 代表2点間の位置 [0.0, 1.0]\nui: 1.0 - u\nt: u * 2π\npi: π\n関数: sin, cos, tan, asin, acos, atan, sqrt")
+                self.eb_formula = ui.eb_text(text="", width=ui.width(5.5), annotation="u: 代表2点間の位置 [0.0, 1.0]\nui: 1.0 - u\nt: u * 2π\nti: ui * 2π\npi: π\n関数: sin, cos, tan, asin, acos, atan, sqrt")
 
             with ui.row_layout():
                 ui.header(label="Smooth")
