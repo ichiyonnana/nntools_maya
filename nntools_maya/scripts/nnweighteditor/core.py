@@ -2822,6 +2822,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
         self.setWindowTitle(window_name)
 
+        # 閉じても隠れるだけだと、ウィンドウを親にした scriptJob が残って選択のたびに表を作り直し続ける
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
         self.settings = QSettings("NNTools", window_name)
 
         cmds.selectPref(trackSelectionOrder=True)
@@ -3054,7 +3057,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """リアルタイム更新が有効なら表示しているオブジェクトの skinCluster を監視し、そうでなければ監視をやめる."""
         skincluster = None
 
-        # ウィンドウは閉じても隠れるだけで、選択の変更による表の更新は続く
         if self.cb_realtime_update.isChecked() and self.isVisible() and self.table_object is not None:
             skincluster = _get_skincluster(self.table_object)
 
@@ -4590,12 +4592,20 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.update_table()
 
     def closeEvent(self, event):
-        """ウィンドウを閉じたらウェイトの監視をやめる.
+        """ウィンドウを閉じたらウェイトの監視をやめ、開いているダイアログを確定せずに閉じる.
 
         Args:
             event (QCloseEvent): クローズイベント
         """
         self.weight_monitor.stop()
+
+        # ウィンドウと一緒に破棄されると done を通らず、レベル補正のプレビューが戻らない
+        if self.levels_dialog is not None:
+            self.levels_dialog.reject()
+
+        if self.curve_dialog is not None:
+            self.curve_dialog.reject()
+
         super(NN_ToolWindow, self).closeEvent(event)
 
     def moveEvent(self, event):
