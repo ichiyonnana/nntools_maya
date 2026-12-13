@@ -3617,7 +3617,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_relative_table_context_menu(self, table, pos):
         """親・子の表のセルのコンテキストメニューを表示する.
 
-        表示しているオブジェクトにバインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        一番上には、セルのジョイントの名前をコピーする項目を表示する。
+        表示しているオブジェクトにバインドされていないジョイントのセルなら、ほかはインフルエンスを追加する項目だけを表示する。
         それ以外なら、スプレッドシートとシーンで選択する項目と正規化対象に指定する項目を表示する。
         表示しているオブジェクトにバインド済みでウェイトが 0 なら、微細なウェイト値を付与する項目も加える。
 
@@ -3635,6 +3636,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         path = item.data(JOINT_PATH_ROLE)
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        copy_action = menu.addAction("名前をコピー")
+        copy_action.triggered.connect(lambda *args: self.copy_influence_names([name]))
 
         if self.table_object is not None and name not in self.average_weight_by_name:
             add_influence_action = menu.addAction("インフルエンスを追加")
@@ -4299,6 +4303,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_table_context_menu(self, pos):
         """スプレッドシートのコンテキストメニューを表示する.
 
+        一番上には、選択しているインフルエンスの名前をコピーする項目を表示する。選択していなければ右クリックした行のインフルエンスを対象にし、
+        どちらも無ければ表示しない。
         表でインフルエンスを選択していれば、選択しているインフルエンスを対象にした項目を表示する。
         選択していなければ、インフルエンスのロックをすべて解除する項目だけを表示する。
         表示しているオブジェクトにバインドされていないインフルエンスの行を右クリックしたら、インフルエンスを追加する項目だけを表示する。
@@ -4311,6 +4317,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         clicked_item = self.table.itemAt(pos)
         clicked_influence_item = self.table.item(clicked_item.row(), 0) if clicked_item and clicked_item.row() > 0 else None
+        copy_influences = self.get_selected_influences()
+
+        if not copy_influences and clicked_influence_item and clicked_influence_item.text():
+            copy_influences = [clicked_influence_item.text()]
+
+        if copy_influences:
+            copy_action = menu.addAction("名前をコピー")
+            copy_action.triggered.connect(lambda *args: self.copy_influence_names(copy_influences))
 
         if clicked_influence_item and clicked_influence_item.text() in self.unbound_influences:
             add_influence_action = menu.addAction("インフルエンスを追加")
@@ -4353,6 +4367,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(clicked_influence))
 
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def copy_influence_names(self, influences):
+        """インフルエンスのノード名 (パスを除いた名前) を、1 行に 1 つずつクリップボードにコピーする.
+
+        Args:
+            influences (list[str]): インフルエンス名
+        """
+        QApplication.clipboard().setText("\n".join(nu.get_basename(influence) for influence in influences))
 
     def specify_normalize_joint(self, joint):
         """正規化対象を指定に切り替え、ジョイントをエディットボックスに入れる.
