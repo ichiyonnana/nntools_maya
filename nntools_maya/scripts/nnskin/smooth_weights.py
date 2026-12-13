@@ -75,32 +75,44 @@ def smooth_object_weights(obj, vids, targets, protect_zero, protect_one, alpha):
         cmds.warning(f"{obj}: no influences match smooth targets")
         return
 
-    # ウェイトのリスト｡ 頂点で全インフルエンスのウェイトがまとまっている [v1w1, v1w2, v1w3, v2w1, v2w2, v2w3] の形
-    current_weights = fn_skin.getWeights(dag, om.MObject.kNullObj)[0]
-    new_weights = om.MDoubleArray(current_weights)
-
     positions = fn_mesh.getPoints()
     vitr = om.MItMeshVertex(dag)
 
+    # メッシュ全体ではなく対象頂点と隣接頂点のウェイトだけを読むため、先に隣接頂点を集める
+    neighbors_by_vid = {}
     for vid in vids:
-        base = num_influences * vid
+        vitr.setIndex(vid)
+        neighbors_by_vid[vid] = vitr.getConnectedVertices()
+
+    read_vids = sorted(set(vids).union(*neighbors_by_vid.values()))
+    position_by_vid = {vid: i for i, vid in enumerate(read_vids)}
+    fn_read_comp = om.MFnSingleIndexedComponent()
+    read_comp = fn_read_comp.create(om.MFn.kMeshVertComponent)
+    fn_read_comp.addElements(read_vids)
+
+    # ウェイトのリスト｡ 頂点で全インフルエンスのウェイトがまとまっている [v1w1, v1w2, v1w3, v2w1, v2w2, v2w3] の形
+    # 頂点は read_vids の順に並んでいるので、頂点 ID から位置を引くには position_by_vid を使う
+    current_weights = fn_skin.getWeights(dag, read_comp)[0]
+    new_weights = om.MDoubleArray(current_weights)
+
+    for vid in vids:
+        base = num_influences * position_by_vid[vid]
         current = current_weights[base:base + num_influences]
 
         if protect_one and any([w >= 0.9999 for w in current]):
             continue
 
         # 対象インフルエンスごとに隣接頂点のウェイトをエッジ長の逆数で加重平均する
-        vitr.setIndex(vid)
         smoothed = [0.0] * len(target_indices)
         total_distance_weight = 0.0
-        for neighbor_vid in vitr.getConnectedVertices():
+        for neighbor_vid in neighbors_by_vid[vid]:
             length = (positions[vid] - positions[neighbor_vid]).length()
 
             if length <= 0.0:
                 continue
 
             distance_weight = 1.0 / length
-            neighbor_base = num_influences * neighbor_vid
+            neighbor_base = num_influences * position_by_vid[neighbor_vid]
             for k, ii in enumerate(target_indices):
                 smoothed[k] += current_weights[neighbor_base + ii] * distance_weight
 
@@ -146,8 +158,8 @@ def smooth_object_weights(obj, vids, targets, protect_zero, protect_one, alpha):
     fn_comp.addElements(vids)
     weights = []
     for vid in vids:
-        weights.extend(new_weights[num_influences * vid:num_influences * (vid + 1)])
+        base = num_influences * position_by_vid[vid]
+        weights.extend(new_weights[base:base + num_influences])
     da_weights = om.MDoubleArray(weights)
 
-    with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
-        fn_skin.setWeights(dag, vtx_comp, all_influences, da_weights)
+    ss.set_weights(dag, fn_skin, vtx_comp, all_influences, da_weights)

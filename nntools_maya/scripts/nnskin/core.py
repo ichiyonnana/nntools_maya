@@ -572,16 +572,15 @@ def copy_weight(selections=None):
     weightclipboard = avg_vtc_weight
 
 
-def _paste_weight_to_vertices(obj, dp_obj, fn_skin, vtx_comp, influences, new_weights):
+def _paste_weight_to_vertices(dp_obj, fn_skin, vtx_comp, influences, new_weights):
     """
-    1 つのメッシュの頂点すべてに同じウェイトを設定する. snapshotState で Undo できるようにする
+    1 つのメッシュの頂点すべてに同じウェイトを設定する. snapshotState プラグインの undoableSetWeights で Undo できるようにする
 
     skinPercent の transformValue と同じ結果にする。new_weights のインフルエンスはロックされていても設定する。
     new_weights に無いインフルエンスは、skinCluster の正規化が Interactive なら 0 にし、それ以外なら変えない。
     Interactive でもロックされていれば変えず、残りに収まるよう new_weights を縮める。
 
     Args:
-        obj (str): メッシュのシェイプのフルパス
         dp_obj (om.MDagPath): シェイプの DAG パス
         fn_skin (oma.MFnSkinCluster): skinCluster の関数セット
         vtx_comp (om.MObject): 設定する頂点のコンポーネント
@@ -622,8 +621,7 @@ def _paste_weight_to_vertices(obj, dp_obj, fn_skin, vtx_comp, influences, new_we
         if normalize_mode != 0:
             cmds.setAttr(normalize_attr, 0)
 
-        with ss.snapshot_state(targets=[obj], normal=False, position=False, color=False, smooth=False, weight=True):
-            fn_skin.setWeights(dp_obj, vtx_comp, om.MIntArray(range(influence_count)), weights, normalize=False)
+        ss.set_weights(dp_obj, fn_skin, vtx_comp, om.MIntArray(range(influence_count)), weights)
 
         if normalize_mode != 0:
             cmds.setAttr(normalize_attr, normalize_mode)
@@ -670,7 +668,7 @@ def paste_weight_as_possible(selections=None):
         # 合計が 1 になるのでペースト先にしか無いインフルエンスは 0 になる
         new_weights = {i: w / total for i, w in weight_list}
 
-        _paste_weight_to_vertices(obj, dp_obj, fn_skin, vtx_comp, influences, new_weights)
+        _paste_weight_to_vertices(dp_obj, fn_skin, vtx_comp, influences, new_weights)
 
 
 def paste_weight_force(selections=None):
