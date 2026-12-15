@@ -1426,6 +1426,9 @@ def combine_skined_mesh(objects=None):
         fn_skin.setWeights(dp_object, all_vtx_comp, influence_indices, om.MDoubleArray(all_weights), normalize=False)
         cmds.setAttr(skincluster + ".normalizeWeights", 1)
 
+    # バインドで選択が変わるため、結合後のメッシュを選択し直す
+    cmds.select(object, replace=True)
+
 
 def _copy_skin_weights_to_duplicate(source, duplicate):
     """source をバインドしているインフルエンスで複製をバインドし、source のウェイトを頂点番号の対応で API で写す
