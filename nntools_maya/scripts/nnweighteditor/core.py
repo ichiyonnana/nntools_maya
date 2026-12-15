@@ -50,8 +50,8 @@ NORMALIZE_CHILD = "child"
 NORMALIZE_SPECIFIED = "specified"
 NORMALIZE_NONE = "none"
 
-# 編集後に丸める単位の桁数
-ROUND_DIGITS = 2
+# 丸める小数点以下の桁数の既定値
+ROUND_DIGITS = 3
 
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
@@ -809,7 +809,7 @@ def _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
-def _edit_target_value(weight, mode, value):
+def _edit_target_value(weight, mode, value, round_digits):
     """編集モードに従って編集対象インフルエンスの新しいウェイトを求める
 
     Args:
@@ -817,6 +817,7 @@ def _edit_target_value(weight, mode, value):
         mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND / EDIT_LEVELS
         value (float | tuple[float, float, float, float, float]): 設定・加算する値。Add% では現在のウェイトに対する割合。Round では使わない。
             Levels では DEFAULT_LEVELS と同じ並びのレベル補正の値
+        round_digits (int): Round で丸める小数点以下の桁数
 
     Returns:
         float: 0.0 - 1.0 に収めた新しいウェイト
@@ -826,7 +827,7 @@ def _edit_target_value(weight, mode, value):
     elif mode == EDIT_ADD:
         new_weight = weight + value
     elif mode == EDIT_ROUND:
-        new_weight = _round_half_up(weight)
+        new_weight = _round_half_up(weight, round_digits)
     elif mode == EDIT_LEVELS:
         new_weight = apply_levels(weight, value)
     else:
@@ -853,25 +854,26 @@ def apply_levels(weight, levels):
     return out_black + (out_white - out_black) * x
 
 
-def _round_half_up(value):
-    """ROUND_DIGITS 桁に四捨五入する
+def _round_half_up(value, digits):
+    """小数点以下 digits 桁に四捨五入する
 
     組み込みの round は偶数丸めなので使わない。
 
     Args:
         value (float): 丸める値
+        digits (int): 残す小数点以下の桁数
 
     Returns:
         float: 四捨五入した値
     """
     # 2 進数の誤差で 0.015 が 0.01499... と扱われないよう、表示どおりの 10 進数にしてから丸める
-    quantum = decimal.Decimal(1).scaleb(-ROUND_DIGITS)
+    quantum = decimal.Decimal(1).scaleb(-digits)
 
     return float(decimal.Decimal(repr(value)).quantize(quantum, rounding=decimal.ROUND_HALF_UP))
 
 
-def _round_weights(row, normalize, locked_columns):
-    """1 頂点分のウェイトを ROUND_DIGITS 桁に四捨五入する
+def _round_weights(row, normalize, locked_columns, digits):
+    """1 頂点分のウェイトを小数点以下 digits 桁に四捨五入する
 
     ロックされているインフルエンスのウェイトは変えない。
 
@@ -879,11 +881,12 @@ def _round_weights(row, normalize, locked_columns):
         row (list[float]): 1 頂点分のウェイト
         normalize (bool): True なら丸めで生じた合計の 1.0 とのずれを最大のウェイトに足す
         locked_columns (set[int]): ロックされているインフルエンスの列
+        digits (int): 残す小数点以下の桁数
 
     Returns:
         list[float]: 丸めたウェイト
     """
-    row = [w if c in locked_columns else _round_half_up(w) for c, w in enumerate(row)]
+    row = [w if c in locked_columns else _round_half_up(w, digits) for c, w in enumerate(row)]
     unlocked_columns = [c for c in range(len(row)) if c not in locked_columns]
 
     if normalize and unlocked_columns:
@@ -892,7 +895,7 @@ def _round_weights(row, normalize, locked_columns):
 
         # ロックされたウェイトが丸められていなければ、ずれも丸めた桁に収まらない
         if sum(row[c] for c in locked_columns) == 0.0:
-            adjusted = _round_half_up(adjusted)
+            adjusted = _round_half_up(adjusted, digits)
 
         row[largest] = adjusted
 
@@ -990,7 +993,7 @@ def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normal
     return partners_by_influence
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True):
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True, round_digits=ROUND_DIGITS):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
@@ -1018,6 +1021,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         blend_ratios (list[float], optional): vertex_indices の順に並べた、編集後のウェイトを適用する比率 (0.0 - 1.0)。省略時はすべて 1.0. Defaults to None.
         base_weights (tuple[list[str], om.MDoubleArray], optional): 編集前のウェイトとして使う _backup_weights の返り値。省略時は現在のウェイト. Defaults to None.
         undoable (bool, optional): False なら Undo できない書き込みにする. Defaults to True.
+        round_digits (int, optional): Round と編集後の丸めで残す小数点以下の桁数. Defaults to ROUND_DIGITS.
 
     Returns:
         tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True,
@@ -1069,7 +1073,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     for v in range(len(vertex_indices)):
         start = v * influence_count
         row = weights[start:start + influence_count]
-        new_values = {c: _edit_target_value(row[c], mode, value) for c in target_columns}
+        new_values = {c: _edit_target_value(row[c], mode, value, round_digits) for c in target_columns}
 
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
@@ -1140,7 +1144,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 row[c] = new_values[c]
 
         if round_weights:
-            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns)
+            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns, round_digits)
 
         if blend_ratios is not None:
             ratio = blend_ratios[v]
@@ -2800,6 +2804,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     edit_values = (0.0, 0.01, 0.05, 0.1, 0.5, 1.0)
     default_display_digits = 7
     max_display_digits = 15
+    default_round_digits = ROUND_DIGITS
+    max_round_digits = 15
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
@@ -3181,10 +3187,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
+        self.le_round_digits = QLineEdit(str(self.default_round_digits))
+        self.le_round_digits.setValidator(QIntValidator(0, self.max_round_digits, self))
+        self.le_round_digits.setFixedWidth(self.le_round_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
+
         display_digits_row = QHBoxLayout()
         display_digits_row.setSpacing(spacing)
         display_digits_row.addWidget(QLabel("表示桁"))
         display_digits_row.addWidget(self.le_display_digits)
+        display_digits_row.addWidget(QLabel("Round桁"))
+        display_digits_row.addWidget(self.le_round_digits)
         display_digits_row.addStretch()
 
         # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
@@ -3419,6 +3431,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings["realtime_update"] = True
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
+        settings["round_digits"] = str(self.default_round_digits)
         settings["normalize_joint"] = ""
         settings["apply_ratio"] = "1.0"
         settings["curve_sliders"] = dict(DEFAULT_CURVE_SLIDER_VALUES)
@@ -3444,6 +3457,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "display_digits" in settings:
                 self.le_display_digits.setText(str(settings["display_digits"]))
+
+            if "round_digits" in settings:
+                self.le_round_digits.setText(str(settings["round_digits"]))
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
@@ -3493,6 +3509,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             settings[key] = next(value for value, button in buttons.items() if button.isChecked())
 
         settings["display_digits"] = self.le_display_digits.text()
+        settings["round_digits"] = self.le_round_digits.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
         settings["apply_ratio"] = self.le_apply_ratio.text()
         settings["curve_sliders"] = self.curve_slider_values
@@ -3516,6 +3533,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 button.toggled.connect(self.save_settings)
 
         self.le_display_digits.textChanged.connect(self.save_settings)
+        self.le_round_digits.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
         self.le_apply_ratio.textChanged.connect(self.save_settings)
 
@@ -3991,7 +4009,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         if soft_weights and selected_vertices:
             vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
 
-        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
+        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios, round_digits=self.get_round_digits())
         self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint)
         self.update_table(selection=selection, edited_weights=edited_weights)
 
@@ -4056,7 +4074,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_joint = self.le_normalize_joint.text().strip()
         round_weights = self.cb_round_after_edit.isChecked()
 
-        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable)
+        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable, round_digits=self.get_round_digits())
 
     @deco.undo_chunk
     def commit_levels(self, obj, vertex_indices, influences, levels, base_weights):
@@ -4186,6 +4204,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         text = self.le_display_digits.text()
 
         return int(text) if text else self.default_display_digits
+
+    def get_round_digits(self):
+        """Round桁のエディットボックスの値を取得する.
+
+        Returns:
+            int: 丸めで残す小数点以下の桁数。空欄なら既定値
+        """
+        text = self.le_round_digits.text()
+
+        return int(text) if text else self.default_round_digits
 
     def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
