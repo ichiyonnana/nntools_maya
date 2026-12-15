@@ -13,6 +13,7 @@ import nnutil.decorator as deco
 import plugin_util.snapshotState as ss
 
 import nnskin.smooth_weights
+import nnskin.relax_deformation
 
 window_name = "NN_Skin"
 window = None
@@ -934,6 +935,7 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="")
                 ui.button(label="Smooth", width=ui.width(3), c=self.on_smooth)
+                ui.button(label="Relax Deformation", width=ui.width(4), c=self.on_relax_deformation)
 
             with ui.row_layout():
                 ui.header(label="RingCopy")
@@ -1162,6 +1164,16 @@ class NN_ToolWindow(object):
 
         for _ in range(iterate):
             nnskin.smooth_weights.smooth_weights(targets, protect_zero=protect_zero, protect_one=protect_one, alpha=alpha)
+
+    @deco.undo_chunk
+    def on_relax_deformation(self, *args):
+        """現在のポーズの変形形状が滑らかになるようにウェイトを調整する"""
+        targets = ui.get_value(self.eb_smooth_target).split()
+        alpha = ui.get_value(self.eb_smooth_blend)
+        iterate = ui.get_value(self.eb_iterate)
+
+        for _ in range(iterate):
+            nnskin.relax_deformation.relax_deformation_weights(targets, alpha=alpha)
 
     def on_set_ring_source(self, *args):
         """Ring Paste のソースとなる頂点を保存する"""
