@@ -2905,6 +2905,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         並び順とゼロの非表示は UI のラジオボタンとチェックボックスに従う。
         インフルエンスの親・子にチェックがあれば、ウェイトが 0 でないインフルエンスの親・子をウェイトが 0 でも追加する。
         追加したインフルエンスは「追加インフルエンスにも適用」にチェックがある場合だけゼロの非表示の対象になる。
+        インフルエンスのみ取得にチェックがあれば、オブジェクト選択時はウェイトを読まず、インフルエンスだけをウェイトを * にして表示する。
         何も選択していないか、skinCluster を持たないメッシュなどの変形可能なジオメトリを選択していれば表をクリアする。
         ただし選択しているインフルエンスはウェイトを空欄にして表に残す。
         ジョイントを選択していれば同様に表をクリアし、シーンで選択しているジョイントと表で選択しているインフルエンスをウェイトを空欄にして表示する。
@@ -2980,18 +2981,30 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.is_weight_update_pending = False
         selected_influences = set(influence for influence, _ in self.selected_cells)
         obj = self.table_object
-        average_weights = None
 
-        if edited_weights is not None:
-            average_weights = get_average_weights_from_edited(obj, self.table_vertex_indices, edited_weights)
+        # ハイポリで全頂点のウェイトを読むと止まるため、オブジェクト選択時はインフルエンスだけを取得してウェイトは不明 (None) にする
+        influences_only = self.cb_influences_only.isChecked() and self.table_vertex_indices is None
 
-        if average_weights is None:
-            average_weights = get_average_weights(obj, self.table_vertex_indices)
-        weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+        if influences_only:
+            _, fn_skin = _get_skin_function_set(obj)
+            weight_by_name = {dp.partialPathName(): None for dp in fn_skin.influenceObjects()}
+            uniform_by_name = {}
+        else:
+            average_weights = None
+
+            if edited_weights is not None:
+                average_weights = get_average_weights_from_edited(obj, self.table_vertex_indices, edited_weights)
+
+            if average_weights is None:
+                average_weights = get_average_weights(obj, self.table_vertex_indices)
+            weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+            uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
+
         self.average_weight_by_name = dict(weight_by_name)
-        uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
         bound_influences = set(weight_by_name)
-        weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
+
+        # ウェイトが不明なインフルエンスは 0 でないとは分からないので、親・子を加えない
+        weighted_influences = [influence for influence, weight in weight_by_name.items() if weight is not None and weight != 0.0]
 
         added_influences = set()
 
@@ -3044,7 +3057,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             weights.append((influence, weight))
 
-        if self.rb_sort_by_weight.isChecked():
+        # ウェイトが不明ならウェイト順は名前順にする
+        if self.rb_sort_by_weight.isChecked() and not influences_only:
             weights.sort(key=lambda x: x[1], reverse=True)
         elif self.rb_sort_by_full_path.isChecked():
             weights.sort(key=lambda x: (cmds.ls(x[0], long=True) or [x[0]])[0].lower())
@@ -3052,8 +3066,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             weights.sort(key=lambda x: x[0].lower())
 
         # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
+        # ウェイトが不明な場合は、ジョイント選択時などの空欄と区別できるよう数値と同じ文字数の * にする
         digits = self.get_display_digits()
-        rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
+        unknown_weight_text = "*" * len("%.*f" % (digits, 0.0))
+        rows = []
+
+        for influence, weight in weights:
+            if influence not in bound_influences:
+                rows.append((influence, ""))
+            elif weight is None:
+                rows.append((influence, unknown_weight_text))
+            else:
+                rows.append((influence, "%.*f" % (digits, weight)))
         self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
         self.update_relative_tables()
@@ -3374,19 +3398,20 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addWidget(self.create_separator())
 
+        column.addLayout(display_digits_row)
+
+        self.cb_influences_only = QCheckBox("インフルエンスのみ取得")
+        self.cb_influences_only.toggled.connect(self.update_table)
+
         self.cb_realtime_update = QCheckBox("リアルタイム更新")
         self.cb_realtime_update.setChecked(True)
         self.cb_realtime_update.toggled.connect(self.update_table)
 
-        self.reset_button = QPushButton("UIをリセット")
-        self.reset_button.clicked.connect(self.on_reset_ui)
-
-        reset_row = QHBoxLayout()
-        reset_row.addLayout(display_digits_row)
-        reset_row.addWidget(self.cb_realtime_update)
-        reset_row.addStretch()
-        reset_row.addWidget(self.reset_button)
-        column.addLayout(reset_row)
+        option_row = QHBoxLayout()
+        option_row.addWidget(self.cb_influences_only)
+        option_row.addWidget(self.cb_realtime_update)
+        option_row.addStretch()
+        column.addLayout(option_row)
 
         for radio_button in self.findChildren(QRadioButton):
             radio_button.setFixedHeight(round(radio_button.sizeHint().height() * 1.25))
@@ -3406,6 +3431,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             "deform_influence": self.cb_deform_influence,
             "deform_influence_parent": self.cb_deform_influence_parent,
             "round_after_edit": self.cb_round_after_edit,
+            "influences_only": self.cb_influences_only,
             "realtime_update": self.cb_realtime_update,
             }
 
@@ -4673,7 +4699,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             event (QResizeEvent): リサイズイベント
         """
         super(NN_ToolWindow, self).resizeEvent(event)
-        self.reset_button.setFixedWidth(self.width() // 3)
         self.settings.setValue("geometry", self.saveGeometry())
 
     def eventFilter(self, watched, event):
