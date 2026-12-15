@@ -927,9 +927,9 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="")
                 ui.text(label="iterate", width=ui.width(1.5))
-                self.eb_iterate = ui.eb_int(v=1.0, min=1, max=10, width=ui.width(1))
+                self.eb_iterate = ui.eb_int(v=1.0, min=1, max=10, width=ui.width(2))
                 ui.text(label="alpha", width=ui.width(1.5))
-                self.eb_smooth_blend = ui.eb_float(v=1.0, width=ui.width(1))
+                self.eb_smooth_blend = ui.eb_float(v=1.0, width=ui.width(2))
 
             with ui.row_layout():
                 ui.header(label="")
