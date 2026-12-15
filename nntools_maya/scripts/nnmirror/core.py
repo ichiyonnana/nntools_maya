@@ -474,9 +474,8 @@ def _show_remap_dialog(title, rows, joints):
 
     def build():
         form = cmds.setParent(q=True)
-        column = cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
-        cmds.text(label="完全一致するインフルエンスが無いため、読み替え先のジョイントを選んで下さい", align="left")
-        cmds.scrollLayout(height=min(400, 30 * len(rows) + 10), childResizable=True)
+        message = cmds.text(label="完全一致するインフルエンスが無いため、読み替え先のジョイントを選んで下さい", align="left")
+        scroll = cmds.scrollLayout(height=min(400, 30 * len(rows) + 10), childResizable=True)
         cmds.rowColumnLayout(numberOfColumns=2, columnSpacing=[(2, 10)], rowSpacing=[(1, 5)])
 
         for key, label, candidates in rows:
@@ -497,12 +496,17 @@ def _show_remap_dialog(title, rows, joints):
 
             menus.append((key, menu, path_by_label))
 
-        cmds.setParent(column)
-        cmds.rowLayout(numberOfColumns=3)
+        cmds.setParent(form)
+        buttons = cmds.rowLayout(numberOfColumns=3)
         cmds.button(label="OK", command=on_ok)
         cmds.button(label="このオブジェクトをスキップ", command=lambda *_: cmds.layoutDialog(dismiss=REMAP_SKIP))
         cmds.button(label="インポートを中止", command=lambda *_: cmds.layoutDialog(dismiss=REMAP_ABORT))
-        cmds.formLayout(form, edit=True, attachForm=[(column, side, 5) for side in ("top", "left", "right", "bottom")])
+        cmds.formLayout(
+            form,
+            edit=True,
+            attachForm=[(message, "top", 5), (message, "left", 5), (message, "right", 5), (scroll, "left", 5), (scroll, "right", 5), (buttons, "left", 5), (buttons, "bottom", 5)],
+            attachControl=[(scroll, "top", 5, message), (scroll, "bottom", 5, buttons)],
+            )
 
     result = cmds.layoutDialog(ui=build, title=title)
 
@@ -1425,6 +1429,9 @@ def combine_skined_mesh(objects=None):
         cmds.setAttr(skincluster + ".normalizeWeights", 0)
         fn_skin.setWeights(dp_object, all_vtx_comp, influence_indices, om.MDoubleArray(all_weights), normalize=False)
         cmds.setAttr(skincluster + ".normalizeWeights", 1)
+
+    # バインドで選択が変わるため、結合後のメッシュを選択し直す
+    cmds.select(object, replace=True)
 
 
 def _copy_skin_weights_to_duplicate(source, duplicate):

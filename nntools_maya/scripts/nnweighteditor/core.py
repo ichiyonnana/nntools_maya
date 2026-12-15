@@ -50,8 +50,8 @@ NORMALIZE_CHILD = "child"
 NORMALIZE_SPECIFIED = "specified"
 NORMALIZE_NONE = "none"
 
-# 編集後に丸める単位の桁数
-ROUND_DIGITS = 2
+# 丸める小数点以下の桁数の既定値
+ROUND_DIGITS = 3
 
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
@@ -809,7 +809,7 @@ def _set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights, undoable
         cmds.setAttr(normalize_attr, normalize_mode)
 
 
-def _edit_target_value(weight, mode, value):
+def _edit_target_value(weight, mode, value, round_digits):
     """編集モードに従って編集対象インフルエンスの新しいウェイトを求める
 
     Args:
@@ -817,6 +817,7 @@ def _edit_target_value(weight, mode, value):
         mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND / EDIT_LEVELS
         value (float | tuple[float, float, float, float, float]): 設定・加算する値。Add% では現在のウェイトに対する割合。Round では使わない。
             Levels では DEFAULT_LEVELS と同じ並びのレベル補正の値
+        round_digits (int): Round で丸める小数点以下の桁数
 
     Returns:
         float: 0.0 - 1.0 に収めた新しいウェイト
@@ -826,7 +827,7 @@ def _edit_target_value(weight, mode, value):
     elif mode == EDIT_ADD:
         new_weight = weight + value
     elif mode == EDIT_ROUND:
-        new_weight = _round_half_up(weight)
+        new_weight = _round_half_up(weight, round_digits)
     elif mode == EDIT_LEVELS:
         new_weight = apply_levels(weight, value)
     else:
@@ -853,25 +854,26 @@ def apply_levels(weight, levels):
     return out_black + (out_white - out_black) * x
 
 
-def _round_half_up(value):
-    """ROUND_DIGITS 桁に四捨五入する
+def _round_half_up(value, digits):
+    """小数点以下 digits 桁に四捨五入する
 
     組み込みの round は偶数丸めなので使わない。
 
     Args:
         value (float): 丸める値
+        digits (int): 残す小数点以下の桁数
 
     Returns:
         float: 四捨五入した値
     """
     # 2 進数の誤差で 0.015 が 0.01499... と扱われないよう、表示どおりの 10 進数にしてから丸める
-    quantum = decimal.Decimal(1).scaleb(-ROUND_DIGITS)
+    quantum = decimal.Decimal(1).scaleb(-digits)
 
     return float(decimal.Decimal(repr(value)).quantize(quantum, rounding=decimal.ROUND_HALF_UP))
 
 
-def _round_weights(row, normalize, locked_columns):
-    """1 頂点分のウェイトを ROUND_DIGITS 桁に四捨五入する
+def _round_weights(row, normalize, locked_columns, digits):
+    """1 頂点分のウェイトを小数点以下 digits 桁に四捨五入する
 
     ロックされているインフルエンスのウェイトは変えない。
 
@@ -879,11 +881,12 @@ def _round_weights(row, normalize, locked_columns):
         row (list[float]): 1 頂点分のウェイト
         normalize (bool): True なら丸めで生じた合計の 1.0 とのずれを最大のウェイトに足す
         locked_columns (set[int]): ロックされているインフルエンスの列
+        digits (int): 残す小数点以下の桁数
 
     Returns:
         list[float]: 丸めたウェイト
     """
-    row = [w if c in locked_columns else _round_half_up(w) for c, w in enumerate(row)]
+    row = [w if c in locked_columns else _round_half_up(w, digits) for c, w in enumerate(row)]
     unlocked_columns = [c for c in range(len(row)) if c not in locked_columns]
 
     if normalize and unlocked_columns:
@@ -892,7 +895,7 @@ def _round_weights(row, normalize, locked_columns):
 
         # ロックされたウェイトが丸められていなければ、ずれも丸めた桁に収まらない
         if sum(row[c] for c in locked_columns) == 0.0:
-            adjusted = _round_half_up(adjusted)
+            adjusted = _round_half_up(adjusted, digits)
 
         row[largest] = adjusted
 
@@ -990,7 +993,7 @@ def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normal
     return partners_by_influence
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True):
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True, round_digits=ROUND_DIGITS):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
@@ -1018,6 +1021,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         blend_ratios (list[float], optional): vertex_indices の順に並べた、編集後のウェイトを適用する比率 (0.0 - 1.0)。省略時はすべて 1.0. Defaults to None.
         base_weights (tuple[list[str], om.MDoubleArray], optional): 編集前のウェイトとして使う _backup_weights の返り値。省略時は現在のウェイト. Defaults to None.
         undoable (bool, optional): False なら Undo できない書き込みにする. Defaults to True.
+        round_digits (int, optional): Round と編集後の丸めで残す小数点以下の桁数. Defaults to ROUND_DIGITS.
 
     Returns:
         tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True,
@@ -1069,7 +1073,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     for v in range(len(vertex_indices)):
         start = v * influence_count
         row = weights[start:start + influence_count]
-        new_values = {c: _edit_target_value(row[c], mode, value) for c in target_columns}
+        new_values = {c: _edit_target_value(row[c], mode, value, round_digits) for c in target_columns}
 
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
@@ -1140,7 +1144,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 row[c] = new_values[c]
 
         if round_weights:
-            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns)
+            row = _round_weights(row, normalize_mode != NORMALIZE_NONE, locked_columns, round_digits)
 
         if blend_ratios is not None:
             ratio = blend_ratios[v]
@@ -2800,6 +2804,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     edit_values = (0.0, 0.01, 0.05, 0.1, 0.5, 1.0)
     default_display_digits = 7
     max_display_digits = 15
+    default_round_digits = ROUND_DIGITS
+    max_round_digits = 15
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
@@ -2899,6 +2905,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         並び順とゼロの非表示は UI のラジオボタンとチェックボックスに従う。
         インフルエンスの親・子にチェックがあれば、ウェイトが 0 でないインフルエンスの親・子をウェイトが 0 でも追加する。
         追加したインフルエンスは「追加インフルエンスにも適用」にチェックがある場合だけゼロの非表示の対象になる。
+        インフルエンスのみ取得にチェックがあれば、オブジェクト選択時はウェイトを読まず、インフルエンスだけをウェイトを * にして表示する。
         何も選択していないか、skinCluster を持たないメッシュなどの変形可能なジオメトリを選択していれば表をクリアする。
         ただし選択しているインフルエンスはウェイトを空欄にして表に残す。
         ジョイントを選択していれば同様に表をクリアし、シーンで選択しているジョイントと表で選択しているインフルエンスをウェイトを空欄にして表示する。
@@ -2974,18 +2981,30 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.is_weight_update_pending = False
         selected_influences = set(influence for influence, _ in self.selected_cells)
         obj = self.table_object
-        average_weights = None
 
-        if edited_weights is not None:
-            average_weights = get_average_weights_from_edited(obj, self.table_vertex_indices, edited_weights)
+        # ハイポリで全頂点のウェイトを読むと止まるため、オブジェクト選択時はインフルエンスだけを取得してウェイトは不明 (None) にする
+        influences_only = self.cb_influences_only.isChecked() and self.table_vertex_indices is None
 
-        if average_weights is None:
-            average_weights = get_average_weights(obj, self.table_vertex_indices)
-        weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+        if influences_only:
+            _, fn_skin = _get_skin_function_set(obj)
+            weight_by_name = {dp.partialPathName(): None for dp in fn_skin.influenceObjects()}
+            uniform_by_name = {}
+        else:
+            average_weights = None
+
+            if edited_weights is not None:
+                average_weights = get_average_weights_from_edited(obj, self.table_vertex_indices, edited_weights)
+
+            if average_weights is None:
+                average_weights = get_average_weights(obj, self.table_vertex_indices)
+            weight_by_name = {influence: weight for influence, weight, _ in average_weights}
+            uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
+
         self.average_weight_by_name = dict(weight_by_name)
-        uniform_by_name = {influence: is_uniform for influence, _, is_uniform in average_weights}
         bound_influences = set(weight_by_name)
-        weighted_influences = [influence for influence, weight in weight_by_name.items() if weight != 0.0]
+
+        # ウェイトが不明なインフルエンスは 0 でないとは分からないので、親・子を加えない
+        weighted_influences = [influence for influence, weight in weight_by_name.items() if weight is not None and weight != 0.0]
 
         added_influences = set()
 
@@ -3038,7 +3057,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             weights.append((influence, weight))
 
-        if self.rb_sort_by_weight.isChecked():
+        # ウェイトが不明ならウェイト順は名前順にする
+        if self.rb_sort_by_weight.isChecked() and not influences_only:
             weights.sort(key=lambda x: x[1], reverse=True)
         elif self.rb_sort_by_full_path.isChecked():
             weights.sort(key=lambda x: (cmds.ls(x[0], long=True) or [x[0]])[0].lower())
@@ -3046,8 +3066,18 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             weights.sort(key=lambda x: x[0].lower())
 
         # バインドされていないインフルエンスのウェイトは 0 ではなく空欄にする
+        # ウェイトが不明な場合は、ジョイント選択時などの空欄と区別できるよう数値と同じ文字数の * にする
         digits = self.get_display_digits()
-        rows = [(influence, "%.*f" % (digits, weight) if influence in bound_influences else "") for influence, weight in weights]
+        unknown_weight_text = "*" * len("%.*f" % (digits, 0.0))
+        rows = []
+
+        for influence, weight in weights:
+            if influence not in bound_influences:
+                rows.append((influence, ""))
+            elif weight is None:
+                rows.append((influence, unknown_weight_text))
+            else:
+                rows.append((influence, "%.*f" % (digits, weight)))
         self.set_table_rows(nu.get_basename(obj), rows, set(influence for influence, _ in weights) - bound_influences, uniform_by_name)
         self.restore_table_selection()
         self.update_relative_tables()
@@ -3181,10 +3211,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
+        self.le_round_digits = QLineEdit(str(self.default_round_digits))
+        self.le_round_digits.setValidator(QIntValidator(0, self.max_round_digits, self))
+        self.le_round_digits.setFixedWidth(self.le_round_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
+
         display_digits_row = QHBoxLayout()
         display_digits_row.setSpacing(spacing)
         display_digits_row.addWidget(QLabel("表示桁"))
         display_digits_row.addWidget(self.le_display_digits)
+        display_digits_row.addWidget(QLabel("Round桁"))
+        display_digits_row.addWidget(self.le_round_digits)
         display_digits_row.addStretch()
 
         # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
@@ -3362,19 +3398,20 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addWidget(self.create_separator())
 
+        column.addLayout(display_digits_row)
+
+        self.cb_influences_only = QCheckBox("インフルエンスのみ取得")
+        self.cb_influences_only.toggled.connect(self.update_table)
+
         self.cb_realtime_update = QCheckBox("リアルタイム更新")
         self.cb_realtime_update.setChecked(True)
         self.cb_realtime_update.toggled.connect(self.update_table)
 
-        self.reset_button = QPushButton("UIをリセット")
-        self.reset_button.clicked.connect(self.on_reset_ui)
-
-        reset_row = QHBoxLayout()
-        reset_row.addLayout(display_digits_row)
-        reset_row.addWidget(self.cb_realtime_update)
-        reset_row.addStretch()
-        reset_row.addWidget(self.reset_button)
-        column.addLayout(reset_row)
+        option_row = QHBoxLayout()
+        option_row.addWidget(self.cb_influences_only)
+        option_row.addWidget(self.cb_realtime_update)
+        option_row.addStretch()
+        column.addLayout(option_row)
 
         for radio_button in self.findChildren(QRadioButton):
             radio_button.setFixedHeight(round(radio_button.sizeHint().height() * 1.25))
@@ -3394,6 +3431,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             "deform_influence": self.cb_deform_influence,
             "deform_influence_parent": self.cb_deform_influence_parent,
             "round_after_edit": self.cb_round_after_edit,
+            "influences_only": self.cb_influences_only,
             "realtime_update": self.cb_realtime_update,
             }
 
@@ -3419,6 +3457,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings["realtime_update"] = True
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
+        settings["round_digits"] = str(self.default_round_digits)
         settings["normalize_joint"] = ""
         settings["apply_ratio"] = "1.0"
         settings["curve_sliders"] = dict(DEFAULT_CURVE_SLIDER_VALUES)
@@ -3444,6 +3483,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "display_digits" in settings:
                 self.le_display_digits.setText(str(settings["display_digits"]))
+
+            if "round_digits" in settings:
+                self.le_round_digits.setText(str(settings["round_digits"]))
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
@@ -3493,6 +3535,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             settings[key] = next(value for value, button in buttons.items() if button.isChecked())
 
         settings["display_digits"] = self.le_display_digits.text()
+        settings["round_digits"] = self.le_round_digits.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
         settings["apply_ratio"] = self.le_apply_ratio.text()
         settings["curve_sliders"] = self.curve_slider_values
@@ -3516,6 +3559,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
                 button.toggled.connect(self.save_settings)
 
         self.le_display_digits.textChanged.connect(self.save_settings)
+        self.le_round_digits.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
         self.le_apply_ratio.textChanged.connect(self.save_settings)
 
@@ -3617,7 +3661,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_relative_table_context_menu(self, table, pos):
         """親・子の表のセルのコンテキストメニューを表示する.
 
-        表示しているオブジェクトにバインドされていないジョイントのセルなら、インフルエンスを追加する項目だけを表示する。
+        一番上には、セルのジョイントの名前をコピーする項目を表示する。
+        表示しているオブジェクトにバインドされていないジョイントのセルなら、ほかはインフルエンスを追加する項目だけを表示する。
         それ以外なら、スプレッドシートとシーンで選択する項目と正規化対象に指定する項目を表示する。
         表示しているオブジェクトにバインド済みでウェイトが 0 なら、微細なウェイト値を付与する項目も加える。
 
@@ -3635,6 +3680,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         path = item.data(JOINT_PATH_ROLE)
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
+
+        copy_action = menu.addAction("名前をコピー")
+        copy_action.triggered.connect(lambda *args: self.copy_influence_names([name]))
 
         if self.table_object is not None and name not in self.average_weight_by_name:
             add_influence_action = menu.addAction("インフルエンスを追加")
@@ -3987,7 +4035,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         if soft_weights and selected_vertices:
             vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
 
-        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios)
+        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios, round_digits=self.get_round_digits())
         self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint)
         self.update_table(selection=selection, edited_weights=edited_weights)
 
@@ -4052,7 +4100,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         normalize_joint = self.le_normalize_joint.text().strip()
         round_weights = self.cb_round_after_edit.isChecked()
 
-        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable)
+        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable, round_digits=self.get_round_digits())
 
     @deco.undo_chunk
     def commit_levels(self, obj, vertex_indices, influences, levels, base_weights):
@@ -4183,6 +4231,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         return int(text) if text else self.default_display_digits
 
+    def get_round_digits(self):
+        """Round桁のエディットボックスの値を取得する.
+
+        Returns:
+            int: 丸めで残す小数点以下の桁数。空欄なら既定値
+        """
+        text = self.le_round_digits.text()
+
+        return int(text) if text else self.default_round_digits
+
     def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
 
@@ -4299,6 +4357,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_table_context_menu(self, pos):
         """スプレッドシートのコンテキストメニューを表示する.
 
+        一番上には、選択しているインフルエンスの名前をコピーする項目を表示する。選択していなければ右クリックした行のインフルエンスを対象にし、
+        どちらも無ければ表示しない。
         表でインフルエンスを選択していれば、選択しているインフルエンスを対象にした項目を表示する。
         選択していなければ、インフルエンスのロックをすべて解除する項目だけを表示する。
         表示しているオブジェクトにバインドされていないインフルエンスの行を右クリックしたら、インフルエンスを追加する項目だけを表示する。
@@ -4311,6 +4371,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         clicked_item = self.table.itemAt(pos)
         clicked_influence_item = self.table.item(clicked_item.row(), 0) if clicked_item and clicked_item.row() > 0 else None
+        copy_influences = self.get_selected_influences()
+
+        if not copy_influences and clicked_influence_item and clicked_influence_item.text():
+            copy_influences = [clicked_influence_item.text()]
+
+        if copy_influences:
+            copy_action = menu.addAction("名前をコピー")
+            copy_action.triggered.connect(lambda *args: self.copy_influence_names(copy_influences))
 
         if clicked_influence_item and clicked_influence_item.text() in self.unbound_influences:
             add_influence_action = menu.addAction("インフルエンスを追加")
@@ -4353,6 +4421,14 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             specify_action.triggered.connect(lambda *args: self.specify_normalize_joint(clicked_influence))
 
         menu.popup(self.table.viewport().mapToGlobal(pos))
+
+    def copy_influence_names(self, influences):
+        """インフルエンスのノード名 (パスを除いた名前) を、1 行に 1 つずつクリップボードにコピーする.
+
+        Args:
+            influences (list[str]): インフルエンス名
+        """
+        QApplication.clipboard().setText("\n".join(nu.get_basename(influence) for influence in influences))
 
     def specify_normalize_joint(self, joint):
         """正規化対象を指定に切り替え、ジョイントをエディットボックスに入れる.
@@ -4623,7 +4699,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             event (QResizeEvent): リサイズイベント
         """
         super(NN_ToolWindow, self).resizeEvent(event)
-        self.reset_button.setFixedWidth(self.width() // 3)
         self.settings.setValue("geometry", self.saveGeometry())
 
     def eventFilter(self, watched, event):
