@@ -1292,7 +1292,7 @@ def _is_same_poses(poses):
     return True
 
 
-def combine_skined_mesh(objects=None):
+def combine_skined_mesh(objects=None, target=None):
     """指定したオブジェクトをウェイトを維持して結合する。
 
     バインド済みのメッシュが含まれる場合は、ウェイトを取得してからアンバインドして結合し、全インフルエンスでバインドし直してウェイトを復帰する。
@@ -1300,6 +1300,8 @@ def combine_skined_mesh(objects=None):
 
     Args:
         objects (list[Mesh or Transform], optional): 結合対象のオブジェクト. Defaults to None.
+        target (str, optional): 結合後のオブジェクトにするグループ。結合したメッシュのシェイプをこのノードの直下に置き、配下の空のグループを削除する。
+            省略時は最後のオブジェクトの名前と親を使う. Defaults to None.
     """
     if not objects:
         objects = cmds.ls(selection=True, flatten=True)
@@ -1316,6 +1318,13 @@ def combine_skined_mesh(objects=None):
     for obj in objects:
         meshes = cmds.listRelatives(obj, allDescendents=True, noIntermediate=True, type='mesh', fullPath=True) or []
         all_meshes.extend(meshes)
+
+    # 使われていない Orig シェイプは結合されずに残り、トランスフォームが消えなくなるので先に削除する
+    # アンバインドすると使用中の Orig も接続が切れるので、その前に行う
+    for transform in set(cmds.listRelatives(all_meshes, parent=True, fullPath=True) or []):
+        for shape in cmds.listRelatives(transform, shapes=True, type='mesh', fullPath=True) or []:
+            if cmds.getAttr(shape + ".intermediateObject") and not cmds.listConnections([shape + ".outMesh", shape + ".worldMesh"], source=False, destination=True):
+                cmds.delete(shape)
 
     skined_meshes = []
 
@@ -1399,12 +1408,41 @@ def combine_skined_mesh(objects=None):
             cmds.skinCluster(skinclusters[mesh], e=True, unbind=True)
 
     object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-    if parent:
-        cmds.parent(object, parent)
+
+    if target:
+        target = cmds.ls(target, long=True)[0]
+
+        # 履歴を消すと元のメッシュが消えて空になったグループが Maya に削除されるので、先に結合結果をグループの下に入れておく
+        object = cmds.parent(object, target)[0]
+        cmds.delete(object, constructionHistory=True)
+
+        # 見た目を変えずに頂点をグループの空間に移し、シェイプだけをグループの直下に付け替える
+        cmds.makeIdentity(object, apply=True, translate=True, rotate=True, scale=True)
+        shape = cmds.listRelatives(object, shapes=True, fullPath=True)[0]
+        cmds.parent(shape, target, shape=True, relative=True)
+        cmds.delete(object)
+
+        # 子孫に transform しか持たない空のグループを、子から先に削除する
+        descendants = cmds.listRelatives(target, allDescendents=True, type="transform", fullPath=True) or []
+        descendants.sort(key=lambda x: x.count('|'), reverse=True)
+
+        for descendant in descendants:
+            if not cmds.objExists(descendant) or cmds.objectType(descendant) != "transform":
+                continue
+
+            if all(cmds.objectType(x) == "transform" for x in cmds.listRelatives(descendant, allDescendents=True, fullPath=True) or []):
+                cmds.delete(descendant)
+
+        object = target
+        cmds.rename(cmds.listRelatives(object, shapes=True, fullPath=True)[0], object.split('|')[-1] + "Shape")
+
     else:
-        cmds.parent(object, world=True)
-    cmds.delete(object, constructionHistory=True)
-    object = cmds.rename(object, name)
+        if parent:
+            cmds.parent(object, parent)
+        else:
+            cmds.parent(object, world=True)
+        cmds.delete(object, constructionHistory=True)
+        object = cmds.rename(object, name)
 
     if skined_meshes:
         # 結合後のメッシュをインフルエンスの和集合でバインドし直してウェイトを復帰する
@@ -2544,7 +2582,41 @@ class NN_ToolWindow(object):
         cmds.rename(poses[0], "bindPose1")
 
     def onCombine(self, *args):
-        combine_skined_mesh()
+        """選択メッシュをウェイトを維持して結合する
+
+        直下にシェイプを持たないトランスフォーム (グループ) は、確認したうえでその子孫のメッシュをすべて選択したものとして扱う。
+        グループを 1 つだけ選択していた場合は、結合後のオブジェクトをそのグループと同じ名前・親・TRS にする。
+        """
+        selection = cmds.ls(selection=True, long=True, flatten=True)
+        objects = []
+        groups = []
+
+        for obj in selection:
+            if cmds.objectType(obj) == "transform" and not cmds.listRelatives(obj, shapes=True):
+                groups.append(obj)
+
+                # 結合後の名前と親は最後のメッシュで決まるので、手動で選択したときと同じアウトライナーの順 (ls の dag) で並べる
+                shapes = cmds.ls(obj, dag=True, type="mesh", noIntermediate=True, long=True)
+                mesh_transforms = [cmds.listRelatives(shape, parent=True, fullPath=True)[0] for shape in shapes]
+                objects.extend(x for x in mesh_transforms if x not in objects)
+
+            elif obj not in objects:
+                objects.append(obj)
+
+        if groups:
+            if not objects:
+
+                return
+
+            cancel = "キャンセル"
+            result = cmds.confirmDialog(title="Combine", message="グループ以下のすべてのメッシュを結合します", button=["OK", cancel], defaultButton="OK", cancelButton=cancel, dismissString=cancel)
+
+            if result == cancel:
+
+                return
+
+        target = groups[0] if len(selection) == 1 and groups else None
+        combine_skined_mesh(objects=objects, target=target)
 
     def onCombineOptions(self, *args):
         mel.eval("CombinePolygonsOptions")
