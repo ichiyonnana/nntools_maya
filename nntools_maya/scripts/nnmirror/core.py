@@ -1570,6 +1570,138 @@ def duplicate_faces(extract=False):
         cmds.bakePartialHistory(shape2, ppt=True)
 
 
+def select_siblings(joint_only=True):
+    """選択ノードの兄弟をすべて選択する。選択ノード自身も含む
+
+    親が無いノードは対象にしない。
+
+    Args:
+        joint_only (bool, optional): True ならジョイントだけを対象にする。False ならジョイントを含むトランスフォームを対象にする. Defaults to True.
+    """
+    node_type = "joint" if joint_only else "transform"
+    siblings = []
+
+    for node in cmds.ls(selection=True, type=node_type, long=True):
+        parent = cmds.listRelatives(node, parent=True, fullPath=True)
+
+        if not parent:
+            continue
+
+        candidates = cmds.listRelatives(parent[0], children=True, type=node_type, fullPath=True) or []
+        siblings.extend(x for x in candidates if x not in siblings)
+
+    if siblings:
+        cmds.select(siblings, replace=True)
+
+
+def select_children(joint_only=True):
+    """選択ノードの直下の子をすべて選択する
+
+    Args:
+        joint_only (bool, optional): True ならジョイントだけを対象にする。False ならジョイントを含むトランスフォームを対象にする. Defaults to True.
+    """
+    node_type = "joint" if joint_only else "transform"
+    children = []
+
+    for node in cmds.ls(selection=True, type=node_type, long=True):
+        candidates = cmds.listRelatives(node, children=True, type=node_type, fullPath=True) or []
+        children.extend(x for x in candidates if x not in children)
+
+    if children:
+        cmds.select(children, replace=True)
+
+
+def _set_world_matrix(node, matrix):
+    """ノードのワールド行列を設定する。Redo しても同じ値になるよう、ローカルの値を setAttr で書き込む
+
+    xform のワールド行列指定は Redo すると元と違う値になるため、xform はローカルの値の計算だけに使う。
+
+    Args:
+        node (str): トランスフォームノード
+        matrix (list[float]): ワールド行列の 16 要素
+    """
+    attributes = ["translate", "rotate", "scale", "shear"]
+    before = {at: cmds.getAttr(f"{node}.{at}")[0] for at in attributes}
+
+    # Undo キューに積まずに xform でローカルの値を求め、元の値に戻しておく
+    undo_state = cmds.undoInfo(q=True, state=True)
+    cmds.undoInfo(stateWithoutFlush=False)
+
+    try:
+        cmds.xform(node, matrix=matrix, worldSpace=True)
+        after = {at: cmds.getAttr(f"{node}.{at}")[0] for at in attributes}
+
+        for at, value in before.items():
+            cmds.setAttr(f"{node}.{at}", *value)
+
+    finally:
+        cmds.undoInfo(stateWithoutFlush=undo_state)
+
+    for at, value in after.items():
+        cmds.setAttr(f"{node}.{at}", *value)
+
+
+def reduce_joints():
+    """選択ジョイントだけを削除し、その子を削除したジョイントの親に付け替える
+
+    子はワールド空間の位置を保つ。親のスケールが不均一な場合、ジョイントはシアーを持てないので回転とスケールはずれる。
+    """
+    joints = cmds.ls(selection=True, type="joint", long=True)
+
+    if not joints:
+        return
+
+    # 付け替えでフルパスが変わるので UUID で引く。子を持つ側から消えないよう深い順に処理する
+    joints.sort(key=lambda x: x.count("|"), reverse=True)
+    joint_uuids = cmds.ls(joints, uuid=True)
+    reparented_uuids = []
+
+    cmds.undoInfo(openChunk=True)
+
+    try:
+        for joint_uuid in joint_uuids:
+            joint = cmds.ls(joint_uuid, long=True)[0]
+            parent = cmds.listRelatives(joint, parent=True, fullPath=True)
+            children = cmds.listRelatives(joint, children=True, type="transform", fullPath=True) or []
+
+            # 子のスケールが変わると segmentScaleCompensate を通して孫以下も動くので、子孫すべてのワールド行列を浅い順に記録する
+            descendants = cmds.listRelatives(joint, allDescendents=True, type="transform", fullPath=True) or []
+            descendants.sort(key=lambda x: x.count("|"))
+            descendant_matrices = [(cmds.ls(x, uuid=True)[0], om.MMatrix(cmds.xform(x, query=True, matrix=True, worldSpace=True))) for x in descendants]
+
+            # 普通に parent するとワールド位置を保つためのトランスフォームが挿入されることがあるので、相対で付け替えてからワールド行列を戻す
+            for child in children:
+                child_uuid = cmds.ls(child, uuid=True)[0]
+
+                if parent:
+                    cmds.parent(child, parent[0], relative=True)
+
+                else:
+                    cmds.parent(child, world=True, relative=True)
+
+                reparented_uuids.append(child_uuid)
+
+            for node_uuid, matrix in descendant_matrices:
+                node = cmds.ls(node_uuid, long=True)[0]
+
+                if not om.MMatrix(cmds.xform(node, query=True, matrix=True, worldSpace=True)).isEquivalent(matrix, 1e-6):
+                    _set_world_matrix(node, list(matrix))
+
+            cmds.delete(cmds.ls(joint_uuid, long=True)[0])
+
+        # 付け替えた子が選択ジョイントでもあった場合は、後で削除されて残っていない
+        remaining = cmds.ls(reparented_uuids, long=True)
+
+        if remaining:
+            cmds.select(remaining, replace=True)
+
+        else:
+            cmds.select(clear=True)
+
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
 class NN_ToolWindow(object):
 
     def __init__(self):
@@ -1658,17 +1790,15 @@ class NN_ToolWindow(object):
                 ui.button(label='Symm', c=self.onSymmetrizeJointOriPos, width=ui.width(2), annotation="")
 
             with ui.row_layout():
-                ui.header()
+                ui.button(label='JointTool', c=self.onJointTool, bgc=ui.color_joint, width=ui.width2)
                 self.eb_prefix_from = ui.eb_text(text="L_")
                 self.eb_prefix_to = ui.eb_text(text="R_")
 
             with ui.row_layout():
                 ui.header(label='')
-                ui.button(label='JointTool', c=self.onJointTool, bgc=ui.color_joint, width=ui.width2)
                 ui.button(label='SetRadius', c=self.onSetRadius, width=ui.width2)
                 ui.button(label="Add Inf", c=self.onAddInfluence, width=ui.width(2))
-
-            ui.separator(width=separator_width)
+                ui.button(label="Reduce Joint", c=self.onReduceJoints, width=ui.width(2.6))
 
             with ui.row_layout():
                 ui.button(label="Orient", c=self.onOrientJointOp, width=ui.width(2))
@@ -1676,6 +1806,13 @@ class NN_ToolWindow(object):
                 ui.button(label="PreserveY", c=self.onOrientPreserveY, dgc=self.onOrientPreserveZ, width=ui.width(2), annotation="L: Preserve Y \nM: Preserve Z")
                 ui.button(label="Equalize", c=self.onJointEqualize, width=ui.width(2))
                 self.bt_pin_children = ui.button(label="PinChild", c=self.onPinChildren, width=ui.width(2), annotation="選択ジョイントの子を今の位置に固定したまま TRS / jointOrient を編集する\nもう一度押すと解除")
+
+            ui.separator(width=separator_width)
+
+            with ui.row_layout():
+                ui.header(label='Select')
+                ui.button(label="Children", c=self.onSelectChildJoints, dgc=self.onSelectChildObjects, width=ui.width(2), annotation="LMB: ジョイントのみ\nMMB: 全オブジェクト")
+                ui.button(label="Siblings", c=self.onSelectSiblingJoints, dgc=self.onSelectSiblingObjects, width=ui.width(2), annotation="LMB: ジョイントのみ\nMMB: 全オブジェクト")
 
             ui.separator(width=separator_width)
 
@@ -2247,6 +2384,26 @@ class NN_ToolWindow(object):
 
     def onSetRadius(self, *args):
         nm.set_radius_auto()
+
+    def onSelectSiblingJoints(self, *args):
+        """選択ジョイントの兄弟ジョイントをすべて選択する"""
+        select_siblings(joint_only=True)
+
+    def onSelectSiblingObjects(self, *args):
+        """選択トランスフォームの兄弟のトランスフォームをすべて選択する"""
+        select_siblings(joint_only=False)
+
+    def onSelectChildJoints(self, *args):
+        """選択ジョイントの直下の子ジョイントをすべて選択する"""
+        select_children(joint_only=True)
+
+    def onSelectChildObjects(self, *args):
+        """選択トランスフォームの直下の子のトランスフォームをすべて選択する"""
+        select_children(joint_only=False)
+
+    def onReduceJoints(self, *args):
+        """選択ジョイントだけを削除し、その子を親に付け替える"""
+        reduce_joints()
 
     def onAddInfluence(self, *args):
         """"選択された全てのジョイントを選択された全てのメッシュのスキンクラスターにインフルエンスとして追加する｡"""
