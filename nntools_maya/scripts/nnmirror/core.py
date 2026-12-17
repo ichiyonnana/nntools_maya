@@ -1400,7 +1400,7 @@ def combine_skined_mesh(objects=None):
         cmds.parent(object, parent)
     else:
         cmds.parent(object, world=True)
-    cmds.bakePartialHistory(object, ppt=True)
+    cmds.delete(object, constructionHistory=True)
     object = cmds.rename(object, name)
 
     if skined_meshes:
