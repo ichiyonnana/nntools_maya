@@ -21,10 +21,13 @@ import plugin_util.snapshotState as ss
 
 from .fast_weight import FastWeightFile
 from . import label_editor
+from . import pin_children
 
 
 window_name = "NN_Mirror"
 window = None
+
+color_pinning = (1.0, 0.6, 0.2)
 
 
 def get_window():
@@ -1591,6 +1594,9 @@ class NN_ToolWindow(object):
         self.layout()
         cmds.showWindow(self.window)
 
+        # 閉じたウィンドウのボタンではモードを解除できなくなるので、ウィンドウと一緒にモードも止める
+        cmds.scriptJob(uiDeleted=[self.window, pin_children.stop], runOnce=True)
+
     def layout(self):
         separator_width = 250
 
@@ -1669,6 +1675,7 @@ class NN_ToolWindow(object):
                 ui.button(label="Radial", c=self.onOrientRadial, width=ui.width(2))
                 ui.button(label="PreserveY", c=self.onOrientPreserveY, dgc=self.onOrientPreserveZ, width=ui.width(2), annotation="L: Preserve Y \nM: Preserve Z")
                 ui.button(label="Equalize", c=self.onJointEqualize, width=ui.width(2))
+                self.bt_pin_children = ui.button(label="PinChild", c=self.onPinChildren, width=ui.width(2), annotation="選択ジョイントの子を今の位置に固定したまま TRS / jointOrient を編集する\nもう一度押すと解除")
 
             ui.separator(width=separator_width)
 
@@ -2204,6 +2211,26 @@ class NN_ToolWindow(object):
         """Z軸を維持してX軸を子に向ける"""
         from . import orient_joint_preserve_secondary as ojps
         ojps.orient_joint_preserve_secondary(primary="x", secondary="z", zero_leaf_orient=True)
+
+    def onPinChildren(self, *args):
+        """子を固定するモードを切り替える"""
+        if pin_children.is_active():
+            pin_children.stop()
+
+        else:
+            pin_children.start(on_stop=self._update_pin_children_button)
+            self._update_pin_children_button()
+
+    def _update_pin_children_button(self):
+        """子を固定するモードの状態をボタンのラベルと色に反映する"""
+        if not cmds.button(self.bt_pin_children, exists=True):
+            return
+
+        if pin_children.is_active():
+            cmds.button(self.bt_pin_children, e=True, label="Pinning", backgroundColor=color_pinning)
+
+        else:
+            cmds.button(self.bt_pin_children, e=True, label="PinChild", backgroundColor=ui.color_default)
 
     def onJointEqualize(self, *args):
         """ジョイントの長さを均等にする"""
