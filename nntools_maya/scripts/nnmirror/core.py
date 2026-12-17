@@ -21,10 +21,13 @@ import plugin_util.snapshotState as ss
 
 from .fast_weight import FastWeightFile
 from . import label_editor
+from . import pin_children
 
 
 window_name = "NN_Mirror"
 window = None
+
+color_pinning = (1.0, 0.6, 0.2)
 
 
 def get_window():
@@ -1289,7 +1292,7 @@ def _is_same_poses(poses):
     return True
 
 
-def combine_skined_mesh(objects=None):
+def combine_skined_mesh(objects=None, target=None):
     """指定したオブジェクトをウェイトを維持して結合する。
 
     バインド済みのメッシュが含まれる場合は、ウェイトを取得してからアンバインドして結合し、全インフルエンスでバインドし直してウェイトを復帰する。
@@ -1297,6 +1300,8 @@ def combine_skined_mesh(objects=None):
 
     Args:
         objects (list[Mesh or Transform], optional): 結合対象のオブジェクト. Defaults to None.
+        target (str, optional): 結合後のオブジェクトにするグループ。結合したメッシュのシェイプをこのノードの直下に置き、配下の空のグループを削除する。
+            省略時は最後のオブジェクトの名前と親を使う. Defaults to None.
     """
     if not objects:
         objects = cmds.ls(selection=True, flatten=True)
@@ -1313,6 +1318,13 @@ def combine_skined_mesh(objects=None):
     for obj in objects:
         meshes = cmds.listRelatives(obj, allDescendents=True, noIntermediate=True, type='mesh', fullPath=True) or []
         all_meshes.extend(meshes)
+
+    # 使われていない Orig シェイプは結合されずに残り、トランスフォームが消えなくなるので先に削除する
+    # アンバインドすると使用中の Orig も接続が切れるので、その前に行う
+    for transform in set(cmds.listRelatives(all_meshes, parent=True, fullPath=True) or []):
+        for shape in cmds.listRelatives(transform, shapes=True, type='mesh', fullPath=True) or []:
+            if cmds.getAttr(shape + ".intermediateObject") and not cmds.listConnections([shape + ".outMesh", shape + ".worldMesh"], source=False, destination=True):
+                cmds.delete(shape)
 
     skined_meshes = []
 
@@ -1396,12 +1408,41 @@ def combine_skined_mesh(objects=None):
             cmds.skinCluster(skinclusters[mesh], e=True, unbind=True)
 
     object, node = cmds.polyUnite(all_meshes, ch=1, mergeUVSets=1, objectPivot=True)
-    if parent:
-        cmds.parent(object, parent)
+
+    if target:
+        target = cmds.ls(target, long=True)[0]
+
+        # 履歴を消すと元のメッシュが消えて空になったグループが Maya に削除されるので、先に結合結果をグループの下に入れておく
+        object = cmds.parent(object, target)[0]
+        cmds.delete(object, constructionHistory=True)
+
+        # 見た目を変えずに頂点をグループの空間に移し、シェイプだけをグループの直下に付け替える
+        cmds.makeIdentity(object, apply=True, translate=True, rotate=True, scale=True)
+        shape = cmds.listRelatives(object, shapes=True, fullPath=True)[0]
+        cmds.parent(shape, target, shape=True, relative=True)
+        cmds.delete(object)
+
+        # 子孫に transform しか持たない空のグループを、子から先に削除する
+        descendants = cmds.listRelatives(target, allDescendents=True, type="transform", fullPath=True) or []
+        descendants.sort(key=lambda x: x.count('|'), reverse=True)
+
+        for descendant in descendants:
+            if not cmds.objExists(descendant) or cmds.objectType(descendant) != "transform":
+                continue
+
+            if all(cmds.objectType(x) == "transform" for x in cmds.listRelatives(descendant, allDescendents=True, fullPath=True) or []):
+                cmds.delete(descendant)
+
+        object = target
+        cmds.rename(cmds.listRelatives(object, shapes=True, fullPath=True)[0], object.split('|')[-1] + "Shape")
+
     else:
-        cmds.parent(object, world=True)
-    cmds.bakePartialHistory(object, ppt=True)
-    object = cmds.rename(object, name)
+        if parent:
+            cmds.parent(object, parent)
+        else:
+            cmds.parent(object, world=True)
+        cmds.delete(object, constructionHistory=True)
+        object = cmds.rename(object, name)
 
     if skined_meshes:
         # 結合後のメッシュをインフルエンスの和集合でバインドし直してウェイトを復帰する
@@ -1567,6 +1608,138 @@ def duplicate_faces(extract=False):
         cmds.bakePartialHistory(shape2, ppt=True)
 
 
+def select_siblings(joint_only=True):
+    """選択ノードの兄弟をすべて選択する。選択ノード自身も含む
+
+    親が無いノードは対象にしない。
+
+    Args:
+        joint_only (bool, optional): True ならジョイントだけを対象にする。False ならジョイントを含むトランスフォームを対象にする. Defaults to True.
+    """
+    node_type = "joint" if joint_only else "transform"
+    siblings = []
+
+    for node in cmds.ls(selection=True, type=node_type, long=True):
+        parent = cmds.listRelatives(node, parent=True, fullPath=True)
+
+        if not parent:
+            continue
+
+        candidates = cmds.listRelatives(parent[0], children=True, type=node_type, fullPath=True) or []
+        siblings.extend(x for x in candidates if x not in siblings)
+
+    if siblings:
+        cmds.select(siblings, replace=True)
+
+
+def select_children(joint_only=True):
+    """選択ノードの直下の子をすべて選択する
+
+    Args:
+        joint_only (bool, optional): True ならジョイントだけを対象にする。False ならジョイントを含むトランスフォームを対象にする. Defaults to True.
+    """
+    node_type = "joint" if joint_only else "transform"
+    children = []
+
+    for node in cmds.ls(selection=True, type=node_type, long=True):
+        candidates = cmds.listRelatives(node, children=True, type=node_type, fullPath=True) or []
+        children.extend(x for x in candidates if x not in children)
+
+    if children:
+        cmds.select(children, replace=True)
+
+
+def _set_world_matrix(node, matrix):
+    """ノードのワールド行列を設定する。Redo しても同じ値になるよう、ローカルの値を setAttr で書き込む
+
+    xform のワールド行列指定は Redo すると元と違う値になるため、xform はローカルの値の計算だけに使う。
+
+    Args:
+        node (str): トランスフォームノード
+        matrix (list[float]): ワールド行列の 16 要素
+    """
+    attributes = ["translate", "rotate", "scale", "shear"]
+    before = {at: cmds.getAttr(f"{node}.{at}")[0] for at in attributes}
+
+    # Undo キューに積まずに xform でローカルの値を求め、元の値に戻しておく
+    undo_state = cmds.undoInfo(q=True, state=True)
+    cmds.undoInfo(stateWithoutFlush=False)
+
+    try:
+        cmds.xform(node, matrix=matrix, worldSpace=True)
+        after = {at: cmds.getAttr(f"{node}.{at}")[0] for at in attributes}
+
+        for at, value in before.items():
+            cmds.setAttr(f"{node}.{at}", *value)
+
+    finally:
+        cmds.undoInfo(stateWithoutFlush=undo_state)
+
+    for at, value in after.items():
+        cmds.setAttr(f"{node}.{at}", *value)
+
+
+def reduce_joints():
+    """選択ジョイントだけを削除し、その子を削除したジョイントの親に付け替える
+
+    子はワールド空間の位置を保つ。親のスケールが不均一な場合、ジョイントはシアーを持てないので回転とスケールはずれる。
+    """
+    joints = cmds.ls(selection=True, type="joint", long=True)
+
+    if not joints:
+        return
+
+    # 付け替えでフルパスが変わるので UUID で引く。子を持つ側から消えないよう深い順に処理する
+    joints.sort(key=lambda x: x.count("|"), reverse=True)
+    joint_uuids = cmds.ls(joints, uuid=True)
+    reparented_uuids = []
+
+    cmds.undoInfo(openChunk=True)
+
+    try:
+        for joint_uuid in joint_uuids:
+            joint = cmds.ls(joint_uuid, long=True)[0]
+            parent = cmds.listRelatives(joint, parent=True, fullPath=True)
+            children = cmds.listRelatives(joint, children=True, type="transform", fullPath=True) or []
+
+            # 子のスケールが変わると segmentScaleCompensate を通して孫以下も動くので、子孫すべてのワールド行列を浅い順に記録する
+            descendants = cmds.listRelatives(joint, allDescendents=True, type="transform", fullPath=True) or []
+            descendants.sort(key=lambda x: x.count("|"))
+            descendant_matrices = [(cmds.ls(x, uuid=True)[0], om.MMatrix(cmds.xform(x, query=True, matrix=True, worldSpace=True))) for x in descendants]
+
+            # 普通に parent するとワールド位置を保つためのトランスフォームが挿入されることがあるので、相対で付け替えてからワールド行列を戻す
+            for child in children:
+                child_uuid = cmds.ls(child, uuid=True)[0]
+
+                if parent:
+                    cmds.parent(child, parent[0], relative=True)
+
+                else:
+                    cmds.parent(child, world=True, relative=True)
+
+                reparented_uuids.append(child_uuid)
+
+            for node_uuid, matrix in descendant_matrices:
+                node = cmds.ls(node_uuid, long=True)[0]
+
+                if not om.MMatrix(cmds.xform(node, query=True, matrix=True, worldSpace=True)).isEquivalent(matrix, 1e-6):
+                    _set_world_matrix(node, list(matrix))
+
+            cmds.delete(cmds.ls(joint_uuid, long=True)[0])
+
+        # 付け替えた子が選択ジョイントでもあった場合は、後で削除されて残っていない
+        remaining = cmds.ls(reparented_uuids, long=True)
+
+        if remaining:
+            cmds.select(remaining, replace=True)
+
+        else:
+            cmds.select(clear=True)
+
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
 class NN_ToolWindow(object):
 
     def __init__(self):
@@ -1590,6 +1763,9 @@ class NN_ToolWindow(object):
 
         self.layout()
         cmds.showWindow(self.window)
+
+        # 閉じたウィンドウのボタンではモードを解除できなくなるので、ウィンドウと一緒にモードも止める
+        cmds.scriptJob(uiDeleted=[self.window, pin_children.stop], runOnce=True)
 
     def layout(self):
         separator_width = 250
@@ -1652,23 +1828,29 @@ class NN_ToolWindow(object):
                 ui.button(label='Symm', c=self.onSymmetrizeJointOriPos, width=ui.width(2), annotation="")
 
             with ui.row_layout():
-                ui.header()
+                ui.button(label='JointTool', c=self.onJointTool, bgc=ui.color_joint, width=ui.width2)
                 self.eb_prefix_from = ui.eb_text(text="L_")
                 self.eb_prefix_to = ui.eb_text(text="R_")
 
             with ui.row_layout():
                 ui.header(label='')
-                ui.button(label='JointTool', c=self.onJointTool, bgc=ui.color_joint, width=ui.width2)
                 ui.button(label='SetRadius', c=self.onSetRadius, width=ui.width2)
                 ui.button(label="Add Inf", c=self.onAddInfluence, width=ui.width(2))
-
-            ui.separator(width=separator_width)
+                ui.button(label="Reduce Joint", c=self.onReduceJoints, width=ui.width(2.6))
 
             with ui.row_layout():
                 ui.button(label="Orient", c=self.onOrientJointOp, width=ui.width(2))
                 ui.button(label="Radial", c=self.onOrientRadial, width=ui.width(2))
                 ui.button(label="PreserveY", c=self.onOrientPreserveY, dgc=self.onOrientPreserveZ, width=ui.width(2), annotation="L: Preserve Y \nM: Preserve Z")
                 ui.button(label="Equalize", c=self.onJointEqualize, width=ui.width(2))
+                self.bt_pin_children = ui.button(label="PinChild", c=self.onPinChildren, width=ui.width(2), annotation="選択ジョイントの子を今の位置に固定したまま TRS / jointOrient を編集する\nもう一度押すと解除")
+
+            ui.separator(width=separator_width)
+
+            with ui.row_layout():
+                ui.header(label='Select')
+                ui.button(label="Children", c=self.onSelectChildJoints, dgc=self.onSelectChildObjects, width=ui.width(2), annotation="LMB: ジョイントのみ\nMMB: 全オブジェクト")
+                ui.button(label="Siblings", c=self.onSelectSiblingJoints, dgc=self.onSelectSiblingObjects, width=ui.width(2), annotation="LMB: ジョイントのみ\nMMB: 全オブジェクト")
 
             ui.separator(width=separator_width)
 
@@ -2151,8 +2333,8 @@ class NN_ToolWindow(object):
             # この復帰用に子の姿勢を保存
             children = cmds.listRelatives(joint, children=True, fullPath=True)
             children_matrix = dict()
-            for child in children:
-                children_matrix[child] = cmds.xform(child, q=True, matrix=True, worldSpace=True)
+            for c in children:
+                children_matrix[c] = cmds.xform(c, q=True, matrix=True, worldSpace=True)
 
             joint_matrix = cmds.xform(joint, q=True, matrix=True, worldSpace=True)
             parent_matrix = cmds.xform(parent, q=True, matrix=True, worldSpace=True)
@@ -2202,8 +2384,28 @@ class NN_ToolWindow(object):
 
     def onOrientPreserveZ(self, *args):
         """Z軸を維持してX軸を子に向ける"""
-        import nnutil.orient_joint_preserve_secondary as ojps
+        from . import orient_joint_preserve_secondary as ojps
         ojps.orient_joint_preserve_secondary(primary="x", secondary="z", zero_leaf_orient=True)
+
+    def onPinChildren(self, *args):
+        """子を固定するモードを切り替える"""
+        if pin_children.is_active():
+            pin_children.stop()
+
+        else:
+            pin_children.start(on_stop=self._update_pin_children_button)
+            self._update_pin_children_button()
+
+    def _update_pin_children_button(self):
+        """子を固定するモードの状態をボタンのラベルと色に反映する"""
+        if not cmds.button(self.bt_pin_children, exists=True):
+            return
+
+        if pin_children.is_active():
+            cmds.button(self.bt_pin_children, e=True, label="Pinning", backgroundColor=color_pinning)
+
+        else:
+            cmds.button(self.bt_pin_children, e=True, label="PinChild", backgroundColor=ui.color_default)
 
     def onJointEqualize(self, *args):
         """ジョイントの長さを均等にする"""
@@ -2220,6 +2422,26 @@ class NN_ToolWindow(object):
 
     def onSetRadius(self, *args):
         nm.set_radius_auto()
+
+    def onSelectSiblingJoints(self, *args):
+        """選択ジョイントの兄弟ジョイントをすべて選択する"""
+        select_siblings(joint_only=True)
+
+    def onSelectSiblingObjects(self, *args):
+        """選択トランスフォームの兄弟のトランスフォームをすべて選択する"""
+        select_siblings(joint_only=False)
+
+    def onSelectChildJoints(self, *args):
+        """選択ジョイントの直下の子ジョイントをすべて選択する"""
+        select_children(joint_only=True)
+
+    def onSelectChildObjects(self, *args):
+        """選択トランスフォームの直下の子のトランスフォームをすべて選択する"""
+        select_children(joint_only=False)
+
+    def onReduceJoints(self, *args):
+        """選択ジョイントだけを削除し、その子を親に付け替える"""
+        reduce_joints()
 
     def onAddInfluence(self, *args):
         """"選択された全てのジョイントを選択された全てのメッシュのスキンクラスターにインフルエンスとして追加する｡"""
@@ -2360,7 +2582,41 @@ class NN_ToolWindow(object):
         cmds.rename(poses[0], "bindPose1")
 
     def onCombine(self, *args):
-        combine_skined_mesh()
+        """選択メッシュをウェイトを維持して結合する
+
+        直下にシェイプを持たないトランスフォーム (グループ) は、確認したうえでその子孫のメッシュをすべて選択したものとして扱う。
+        グループを 1 つだけ選択していた場合は、結合後のオブジェクトをそのグループと同じ名前・親・TRS にする。
+        """
+        selection = cmds.ls(selection=True, long=True, flatten=True)
+        objects = []
+        groups = []
+
+        for obj in selection:
+            if cmds.objectType(obj) == "transform" and not cmds.listRelatives(obj, shapes=True):
+                groups.append(obj)
+
+                # 結合後の名前と親は最後のメッシュで決まるので、手動で選択したときと同じアウトライナーの順 (ls の dag) で並べる
+                shapes = cmds.ls(obj, dag=True, type="mesh", noIntermediate=True, long=True)
+                mesh_transforms = [cmds.listRelatives(shape, parent=True, fullPath=True)[0] for shape in shapes]
+                objects.extend(x for x in mesh_transforms if x not in objects)
+
+            elif obj not in objects:
+                objects.append(obj)
+
+        if groups:
+            if not objects:
+
+                return
+
+            cancel = "キャンセル"
+            result = cmds.confirmDialog(title="Combine", message="グループ以下のすべてのメッシュを結合します", button=["OK", cancel], defaultButton="OK", cancelButton=cancel, dismissString=cancel)
+
+            if result == cancel:
+
+                return
+
+        target = groups[0] if len(selection) == 1 and groups else None
+        combine_skined_mesh(objects=objects, target=target)
 
     def onCombineOptions(self, *args):
         mel.eval("CombinePolygonsOptions")
@@ -2411,11 +2667,12 @@ class NN_ToolWindow(object):
         selection = cmds.ls(selection=True)
 
         if selection:
-            if cmds.objectType(selection[0]) in ('transform', 'mesh'):
-                duplicate_object()
-
-            elif cmds.filterExpand(selection[0], selectionMask=34):
+            # コンポーネントも objectType が mesh を返すので、フェースの判定を先に行う
+            if cmds.filterExpand(selection[0], selectionMask=34):
                 duplicate_faces()
+
+            elif cmds.objectType(selection[0]) in ('transform', 'mesh'):
+                duplicate_object()
 
             else:
                 return

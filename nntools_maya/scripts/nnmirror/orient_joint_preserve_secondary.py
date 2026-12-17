@@ -26,20 +26,22 @@ def orient_joint_preserve_secondary(primary="x", secondary="y", zero_leaf_orient
 
     # 全てのジョイントに対して反復
     for joint in joints:
-        # 子の取得｡無ければスキップ
-        child = (cmds.listRelatives(joint, fullPath=True) or [None])[0]
+        # 子の取得｡無ければスキップ｡主軸は最初の子に向ける
+        children = cmds.listRelatives(joint, fullPath=True) or []
 
-        if not child:
+        if not children:
             if zero_leaf_orient:
                 cmds.setAttr(joint + ".jointOrient", 0, 0, 0)
             continue
+
+        child = children[0]
 
         # ジョイントとその子の位置を取得
         joint_pos = om.MVector(cmds.xform(joint, q=True, t=True, ws=True))
         child_pos = om.MVector(cmds.xform(child, q=True, t=True, ws=True))
 
         current_joint_matrix = cmds.xform(joint, q=True, m=True, ws=True)
-        current_child_matrix = cmds.xform(child, q=True, m=True, ws=True)
+        current_child_matrices = [cmds.xform(c, q=True, m=True, ws=True) for c in children]
 
         # 現在のジョイントの補助軸のベクトルを取得
         if secondary == "x":
@@ -94,8 +96,11 @@ def orient_joint_preserve_secondary(primary="x", secondary="y", zero_leaf_orient
 
         # ジョイントの行列を更新し､子の行列を復帰する
         cmds.xform(joint, m=new_matrix, ws=True)
-        cmds.xform(child, m=current_child_matrix, ws=True)
+        for c, m in zip(children, current_child_matrices):
+            cmds.xform(c, m=m, ws=True)
 
         # rotation を orient に移す
         cmds.makeIdentity(joint, apply=True, t=False, r=True, s=False, n=False, pn=True)
-        cmds.makeIdentity(child, apply=True, t=False, r=True, s=False, n=False, pn=True)
+
+        for c in children:
+            cmds.makeIdentity(c, apply=True, t=False, r=True, s=False, n=False, pn=True)
