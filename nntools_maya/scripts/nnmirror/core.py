@@ -2151,8 +2151,8 @@ class NN_ToolWindow(object):
             # この復帰用に子の姿勢を保存
             children = cmds.listRelatives(joint, children=True, fullPath=True)
             children_matrix = dict()
-            for child in children:
-                children_matrix[child] = cmds.xform(child, q=True, matrix=True, worldSpace=True)
+            for c in children:
+                children_matrix[c] = cmds.xform(c, q=True, matrix=True, worldSpace=True)
 
             joint_matrix = cmds.xform(joint, q=True, matrix=True, worldSpace=True)
             parent_matrix = cmds.xform(parent, q=True, matrix=True, worldSpace=True)
