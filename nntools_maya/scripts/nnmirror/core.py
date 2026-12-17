@@ -2411,11 +2411,12 @@ class NN_ToolWindow(object):
         selection = cmds.ls(selection=True)
 
         if selection:
-            if cmds.objectType(selection[0]) in ('transform', 'mesh'):
-                duplicate_object()
-
-            elif cmds.filterExpand(selection[0], selectionMask=34):
+            # コンポーネントも objectType が mesh を返すので、フェースの判定を先に行う
+            if cmds.filterExpand(selection[0], selectionMask=34):
                 duplicate_faces()
+
+            elif cmds.objectType(selection[0]) in ('transform', 'mesh'):
+                duplicate_object()
 
             else:
                 return
