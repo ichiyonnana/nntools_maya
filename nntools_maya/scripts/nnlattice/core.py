@@ -128,7 +128,7 @@ def add_lattice_menber(lattice=None, targets=None):
         selections = cmds.ls(selection=True, flatten=True)
 
         for sel in selections:
-            shape = (cmds.listRelatives(sel, shapes=True) or [None])[0]
+            shape = (cmds.listRelatives(sel, shapes=True, fullPath=True) or [None])[0]
 
             if shape and cmds.objectType(shape, isType="lattice"):
                 lattice = shape
@@ -141,7 +141,7 @@ def add_lattice_menber(lattice=None, targets=None):
         ffd = cmds.listConnections(lattice, type="ffd")[0]
 
     elif cmds.objectType(lattice, isType="transform"):
-        shape = (cmds.listRelatives(lattice, shapes=True) or [None])[0]
+        shape = (cmds.listRelatives(lattice, shapes=True, fullPath=True) or [None])[0]
 
         if not shape:
             return
@@ -224,7 +224,7 @@ def get_selected_lattice_and_points(selected_lattice_points=[]):
 
     if selected_lattice_points:
         # ラティスポイントが選択されていた場合
-        lattice = cmds.listRelatives(cmds.polyListComponentConversion(selected_lattice_points[0])[0], parent=True)[0]
+        lattice = cmds.listRelatives(cmds.polyListComponentConversion(selected_lattice_points[0])[0], parent=True, fullPath=True)[0]
 
     else:
         selected_lattice = [x for x in cmds.ls(selection=True, flatten=True) if nu.get_shape(x) and cmds.objectType(nu.get_shape(x), isType="lattice")]
@@ -271,7 +271,7 @@ def rebuild_lattice(lattice=None, s=None, t=None, u=None):
 
         # シェープとしてラティスを持つトランスフォームが選択されている場合
         if selected_trs:
-            shapes = cmds.listRelatives(selected_trs[0], shapes=True)
+            shapes = cmds.listRelatives(selected_trs[0], shapes=True, fullPath=True)
 
             if shapes and cmds.objectType(shapes[0], isType="lattice"):
                 lattice = selected_trs[0]
@@ -284,7 +284,7 @@ def rebuild_lattice(lattice=None, s=None, t=None, u=None):
             if selected_lattice_point:
                 # ラティスポイントが選択されていた場合
                 lattice_shape = cmds.polyListComponentConversion(selected_lattice_point[0])[0]
-                lattice = cmds.listRelatives(lattice_shape, parent=True)[0]
+                lattice = cmds.listRelatives(lattice_shape, parent=True, fullPath=True)[0]
                 object_mode = False
 
         if not lattice:
@@ -294,7 +294,7 @@ def rebuild_lattice(lattice=None, s=None, t=None, u=None):
 
     # 再分割対象ラティスのノード名取得
     lattice_trs = lattice
-    lattice_name = cmds.listRelatives(lattice_trs, shapes=True)[0]
+    lattice_name = cmds.listRelatives(lattice_trs, shapes=True, fullPath=True)[0]
 
     # 再分割対象ラティスの分割数を保存
     orig_s = cmds.getAttr(lattice_name + ".sDivisions")
@@ -393,7 +393,7 @@ def smooth_lattice_point(ratio=0.1, prevent_dent=True):
         return
 
     # ラティスオブジェクト
-    lattice = cmds.listRelatives(cmds.polyListComponentConversion(selected_lattice_points[0])[0], parent=True)[0]
+    lattice = cmds.listRelatives(cmds.polyListComponentConversion(selected_lattice_points[0])[0], parent=True, fullPath=True)[0]
 
     # インデックス範囲
     div_s = cmds.getAttr(lattice + ".sDivisions")
@@ -554,7 +554,7 @@ def toggle_envelope(lattices=None):
 
         if selected_lattice_point:
             # ラティスポイントが選択されていた場合
-            lattices = [nu.pynode(cmds.polyListComponentConversion(selected_lattice_point[0])[0])]
+            lattices = [cmds.polyListComponentConversion(selected_lattice_point[0])[0]]
 
         else:
             lattices = []
@@ -600,7 +600,7 @@ def apply_lattice(lattices=[]):
     if not lattices:
         lattices = []
         for sel in cmds.ls(selection=True, flatten=True):
-            for lattice in cmds.listRelatives(sel, ad=True, type="lattice"):
+            for lattice in cmds.listRelatives(sel, ad=True, type="lattice", fullPath=True):
                 lattices.append(lattice)
 
         if not lattices:
@@ -649,7 +649,7 @@ def apply_lattice(lattices=[]):
 def reset_lattice(lattices=[]):
     # 引数が無効なら選択オブジェクトからラティスを取得する
     if not lattices:
-        lattices = [x for sel in cmds.ls(selection=True, flatten=True) for x in cmds.listRelatives(sel, ad=True) if cmds.objectType(x, isType="lattice")]
+        lattices = [x for sel in cmds.ls(selection=True, flatten=True) for x in cmds.listRelatives(sel, ad=True, fullPath=True) if cmds.objectType(x, isType="lattice")]
 
         if not lattices:
             raise Exception
@@ -671,103 +671,73 @@ class NN_ToolWindow(object):
         if cmds.window(self.window, exists=True):
             cmds.deleteUI(self.window, window=True)
 
-        # プリファレンスの有無による分岐
-        if cmds.windowPref(self.window, exists=True):
-            # ウィンドウのプリファレンスがあれば位置だけ保存して削除
-            position = cmds.windowPref(self.window, q=True, topLeftCorner=True)
-            cmds.windowPref(self.window, remove=True)
-
-            # 前回位置に指定したサイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                topLeftCorner=position,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
-
-        else:
-            # プリファレンスがなければデフォルト位置に指定サイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
+        cmds.window(
+            self.window,
+            t=self.title,
+            maximizeButton=False,
+            minimizeButton=False,
+            widthHeight=self.size,
+            sizeable=False,
+            resizeToFitChildren=True
+            )
 
         self.layout()
         cmds.showWindow(self.window)
 
     def layout(self):
-        ui.column_layout()
+        with ui.column_layout():
 
-        # 絶対モード
+            # 絶対モード
 
-        ui.row_layout()
-        ui.header(label='Divsions')
-        self.rebuild_s = ui.eb_int(v=3, cc=self.onChangeS)
-        self.rebuild_t = ui.eb_int(v=3, cc=self.onChangeT)
-        self.rebuild_u = ui.eb_int(v=3, cc=self.onChangeU)
-        ui.button(label='Get', c=self.onGetDivisions)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='Divsions')
+                self.rebuild_s = ui.eb_int(v=3, cc=self.onChangeS)
+                self.rebuild_t = ui.eb_int(v=3, cc=self.onChangeT)
+                self.rebuild_u = ui.eb_int(v=3, cc=self.onChangeU)
+                ui.button(label='Get', c=self.onGetDivisions)
 
-        ui.row_layout()
-        ui.header(label='Rebuild')
-        ui.button(label='S', c=self.onRebuildS, width=ui.width(2))
-        ui.button(label='T', c=self.onRebuildT, width=ui.width(2))
-        ui.button(label='U', c=self.onRebuildU, width=ui.width(2))
-        ui.button(label='STU', c=self.onRebuidLattice)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='Rebuild')
+                ui.button(label='S', c=self.onRebuildS, width=ui.width(2))
+                ui.button(label='T', c=self.onRebuildT, width=ui.width(2))
+                ui.button(label='U', c=self.onRebuildU, width=ui.width(2))
+                ui.button(label='STU', c=self.onRebuidLattice)
 
-        ui.row_layout()
-        ui.header(label='')
-        ui.button(label='-1', c=self.onSub1)
-        ui.button(label='+1', c=self.onAdd1)
-        ui.button(label='/2', c=self.onDiv2)
-        ui.button(label='x2', c=self.onMul2)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='')
+                ui.button(label='-1', c=self.onSub1)
+                ui.button(label='+1', c=self.onAdd1)
+                ui.button(label='/2', c=self.onDiv2)
+                ui.button(label='x2', c=self.onMul2)
 
-        ui.row_layout()
-        ui.header(label='Func')
-        ui.button(label='Smooth', c=self.onSmoothLatticePoint)
-        self.cb_smooth_completely = ui.check_box(label="completely", v=False)
-        ui.button(label='SymX', c=self.onSymmetrizeX)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='Func')
+                ui.button(label='Smooth', c=self.onSmoothLatticePoint)
+                self.cb_smooth_completely = ui.check_box(label="completely", v=False)
+                ui.button(label='SymX', c=self.onSymmetrizeX)
 
-        ui.row_layout()
-        ui.header(label="")
-        ui.button(label='Add Member', c=self.onAddMember)
-        ui.button(label='Select Member', c=self.onSelectMember)
-        ui.end_layout()
-        ui.row_layout()
+            with ui.row_layout():
+                ui.header(label="")
+                ui.button(label='Add Member', c=self.onAddMember)
+                ui.button(label='Select Member', c=self.onSelectMember)
+            with ui.row_layout():
 
-        ui.header(label="")
-        ui.button(label='Apply Lattice', c=self.onApplyLattice)
-        ui.button(label='Match Lattice', c=self.onMatchLattice)
-        ui.button(label='Reset', c=self.onResetLattice)
-        ui.end_layout()
+                ui.header(label="")
+                ui.button(label='Apply Lattice', c=self.onApplyLattice)
+                ui.button(label='Match Lattice', c=self.onMatchLattice)
+                ui.button(label='Reset', c=self.onResetLattice)
 
-        ui.row_layout()
-        ui.header(label='Select')
-        ui.button(label='inner', c=self.onSelectInner)
-        ui.button(label='surface', c=self.onSelectSurface)
-        ui.button(label='grow', c=self.onSelectGrow)
-        ui.button(label='shrink', c=self.onSelectShrink)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='Select')
+                ui.button(label='inner', c=self.onSelectInner)
+                ui.button(label='surface', c=self.onSelectSurface)
+                ui.button(label='grow', c=self.onSelectGrow)
+                ui.button(label='shrink', c=self.onSelectShrink)
 
-        ui.row_layout()
-        ui.header(label='Etc')
-        ui.button(label='Toggle Envelope', c=self.onToggleEnvelope)
-        ui.button(label='Hide Deformers', c=self.onHideDeformers)
-        ui.end_layout()
-
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label='Etc')
+                ui.button(label='Toggle Envelope', c=self.onToggleEnvelope)
+                ui.button(label='Hide Deformers', c=self.onHideDeformers)
 
     def onChangeS(self, *args):
         s = ui.get_value(self.rebuild_s)
@@ -790,7 +760,7 @@ class NN_ToolWindow(object):
         selected_trs = cmds.ls(selection=True, type="transform")
 
         if selected_trs:
-            shapes = cmds.listRelatives(selected_trs[0], shapes=True)
+            shapes = cmds.listRelatives(selected_trs[0], shapes=True, fullPath=True)
 
             if shapes and cmds.objectType(shapes[0], isType="lattice"):
                 target_lattice = selected_trs[0]
@@ -801,7 +771,7 @@ class NN_ToolWindow(object):
             return
 
         lattice_trs = target_lattice
-        lattice_name = cmds.listRelatives(lattice_trs, shapes=True)[0]
+        lattice_name = cmds.listRelatives(lattice_trs, shapes=True, fullPath=True)[0]
 
         s, t, u = get_divisions(lattice_name)
 
@@ -909,10 +879,9 @@ class NN_ToolWindow(object):
             ffd, s, t, u = re.search(r"(.+)\.pt\[(\d+)\]\[(\d+)\]\[(\d+)\]", p).groups()
             s = int(s)
             s_div = cmds.getAttr(f"{ffd}.sDivisions")
-            
+
             x, y, z = cmds.xform(f"{ffd}.pt[{s_div-s-1}][{t}][{u}]", query=True, translation=True, objectSpace=True)
             cmds.xform(f"{ffd}.pt[{s}][{t}][{u}]", translation=(-x, y, z), objectSpace=True)
-
 
     def onSelectInner(self, *args):
         select_inner()

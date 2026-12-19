@@ -5,6 +5,7 @@ import re
 import maya.cmds as cmds
 import maya.mel as mel
 import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
 import maya.OpenMayaUI as omui
 
 import nnutil.ui as ui
@@ -13,11 +14,11 @@ import nnutil.decorator as nd
 import nnutil.inview_editor as nie
 
 if int(cmds.about(version=True)) >= 2025:
-    from PySide6 import QtWidgets
+    from PySide6 import QtWidgets, QtGui
     import shiboken6 as shiboken
 
 else:
-    from PySide2 import QtWidgets
+    from PySide2 import QtWidgets, QtGui
     import shiboken2 as shiboken
 
 
@@ -770,7 +771,31 @@ def init_env():
 
     mel.eval("ToggleShelf;")
     mel.eval(f'jumpToNamedShelf("{default_shelf_name}");')
-    nm.resize_editor("Shelf", x=3441, y=0, width=396, height=1517)
+
+    # シェルフの位置とサイズを Maya メインウィンドウが存在するモニタのサイズと Maya の UI スケールから計算
+    maya_window = get_maya_window()
+    screen = QtGui.QGuiApplication.screenAt(maya_window.frameGeometry().center())
+    if screen is None:
+        screen = QtGui.QGuiApplication.primaryScreen()
+    screen_geo = screen.geometry()
+    
+    base_width = 274
+    base_height = 1008
+    maya_real_scale_value = cmds.mayaDpiSetting(query=True, realScaleValue=True)
+
+    shelf_width = base_width * maya_real_scale_value
+    shelf_height = base_height * maya_real_scale_value
+    pos_x = screen_geo.width() - shelf_width
+    pos_y = 0
+
+    # シェルフの位置とサイズを設定
+    nm.resize_editor(
+        "Shelf",
+        x=pos_x,
+        y=pos_y,
+        width=shelf_width,
+        height=shelf_height,
+    )
 
     # incremental save
     cmds.optionVar(intValue=("isIncrementalSaveEnabled", 1))
@@ -785,3 +810,94 @@ def init_env():
     cmds.autoSave(en=True)
     cmds.autoSave(limitBackups=False)
     cmds.autoSave(interval=60*4)
+
+
+@nd.undo_chunk
+def unparent_one_level(objects=None):
+    """選択オブジェクトを1階層だけ上へ付け替える(grandparentが無ければワールドへ)."""
+    if not objects:
+        objects = cmds.ls(selection=True, long=True)
+
+    for obj in objects:
+        parent = cmds.listRelatives(obj, parent=True, fullPath=True)
+        if not parent:
+            # 既にワールド直下
+            continue
+
+        grandparent = cmds.listRelatives(parent[0], parent=True, fullPath=True)
+        if grandparent:
+            cmds.parent(obj, grandparent[0])
+        else:
+            cmds.parent(obj, world=True)
+
+
+def _get_border_vertex_component(dp_obj):
+    """メッシュのボーダー頂点のインデックス (昇順) とそのコンポーネントを返す."""
+    border_indices = []
+    it_vtx = om.MItMeshVertex(dp_obj)
+
+    while not it_vtx.isDone():
+        if it_vtx.onBoundary():
+            border_indices.append(it_vtx.index())
+
+        it_vtx.next()
+
+    fn_comp = om.MFnSingleIndexedComponent()
+    comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(border_indices)
+
+    return border_indices, comp
+
+
+@nd.undo_chunk
+def delete_nondeformer_history(objects=None):
+    """ボーダー頂点のウェイトを退避・復帰しながらノンデフォーマーヒストリを削除する.
+
+    Maya 2019 以降はノンデフォーマーヒストリ削除時にボーダー頂点のウェイトが壊れるため、
+    削除前にボーダー頂点のウェイトと位置を取得し、削除後に位置が最も近いボーダー頂点のウェイトで上書きする.
+    """
+    if not objects:
+        objects = cmds.ls(selection=True, objectsOnly=True)
+
+    for obj in objects:
+        skincluster_list = cmds.ls(cmds.listHistory(obj), type="skinCluster") or []
+
+        # スキンクラスターが無ければヒストリ削除のみ
+        if not skincluster_list:
+            cmds.bakePartialHistory(obj, prePostDeformers=True)
+            continue
+
+        skincluster = skincluster_list[0]
+
+        slist = om.MSelectionList()
+        slist.add(obj)
+        slist.add(skincluster)
+        dp_obj = slist.getDagPath(0)
+        fn_skin = oma.MFnSkinCluster(slist.getDependNode(1))
+
+        # ヒストリ削除前のボーダー頂点の位置とウェイト
+        src_indices, src_comp = _get_border_vertex_component(dp_obj)
+
+        if not src_indices:
+            cmds.bakePartialHistory(obj, prePostDeformers=True)
+            continue
+
+        src_points = om.MFnMesh(dp_obj).getPoints(om.MSpace.kObject)
+        src_border_points = [src_points[i] for i in src_indices]
+        weights, num_influences = fn_skin.getWeights(dp_obj, src_comp)
+        src_weights = list(weights)
+
+        cmds.bakePartialHistory(obj, prePostDeformers=True)
+
+        # ヒストリ削除後はインデックスがずれているので、位置が最も近い削除前のボーダー頂点のウェイトを使う
+        dst_indices, dst_comp = _get_border_vertex_component(dp_obj)
+        dst_points = om.MFnMesh(dp_obj).getPoints(om.MSpace.kObject)
+        dst_weights = []
+
+        for dst_index in dst_indices:
+            dst_point = dst_points[dst_index]
+            nearest = min(range(len(src_border_points)), key=lambda i: src_border_points[i].distanceTo(dst_point))
+            dst_weights.extend(src_weights[nearest * num_influences:(nearest + 1) * num_influences])
+
+        influence_indices = om.MIntArray(list(range(num_influences)))
+        fn_skin.setWeights(dp_obj, dst_comp, influence_indices, om.MDoubleArray(dst_weights), normalize=False)

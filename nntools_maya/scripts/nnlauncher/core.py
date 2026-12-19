@@ -3,9 +3,6 @@
 """
 import sys
 
-if sys.version_info.major >= 3:
-    import importlib
-
 import maya.cmds as cmds
 
 import nnutil.core as nu
@@ -49,6 +46,8 @@ class NN_ToolWindow(object):
         "nndeform",
         "nntexture",
         "nnline",
+        "nnweighteditor",
+        "nnoutliner",
         ]
 
     def __init__(self):
@@ -65,101 +64,93 @@ class NN_ToolWindow(object):
             cmds.deleteUI(self.window, window=True)
 
         cursor_pos = QtGui.QCursor().pos()
+        position = (cursor_pos.y(), cursor_pos.x())
 
-        # プリファレンスの有無による分岐
+        # 保存済みの位置が topLeftCorner より優先されるのでプリファレンスを削除する
         if cmds.windowPref(self.window, exists=True):
-            # ウィンドウのプリファレンスがあれば位置だけ保存して削除
-            position = (cursor_pos.y(), cursor_pos.x())
             cmds.windowPref(self.window, remove=True)
 
-            # 前回位置に指定したサイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                topLeftCorner=position,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
-
-        else:
-            # プリファレンスがなければデフォルト位置に指定サイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
+        # カーソル位置に指定したサイズで表示
+        cmds.window(
+            self.window,
+            t=self.title,
+            maximizeButton=False,
+            minimizeButton=False,
+            topLeftCorner=position,
+            widthHeight=self.size,
+            sizeable=False,
+            resizeToFitChildren=True
+            )
 
         self.layout()
         cmds.showWindow(self.window)
 
     def layout(self):
-        ui.column_layout()
+        with ui.column_layout():
+            with ui.row_layout():
+                ui.header(label="Edit:")
+                ui.button(label="Mirror", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onMirror)
+                ui.button(label="UV", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onUV)
+                ui.button(label="Camera", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCamera)
+                ui.button(label="Outliner", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onOutliner)
 
-        ui.row_layout()
-        ui.header(label="Edit:")
-        ui.button(label="Mirror", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onMirror)
-        ui.button(label="UV", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onUV)
-        ui.button(label="Camera", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCamera)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Align:")
+                ui.button(label="RingWidth", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onRingWidth)
+                ui.button(label="Curve", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCurve)
+                ui.button(label="Simplify", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSimplify)
+                ui.button(label="Straighten", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onStraighten)
 
-        ui.row_layout()
-        ui.header(label="Align:")
-        ui.button(label="RingWidth", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onRingWidth)
-        ui.button(label="Curve", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCurve)
-        ui.button(label="Simplify", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSimplify)
-        ui.button(label="Straighten", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onStraighten)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Util:")
+                ui.button(label="Lattice", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onLattice)
+                ui.button(label="Normal", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onNormal)
+                ui.button(label="VColor", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onVColor)
+                ui.button(label="Sweep", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSweep)
 
-        ui.row_layout()
-        ui.header(label="Util:")
-        ui.button(label="Lattice", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onLattice)
-        ui.button(label="Normal", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onNormal)
-        ui.button(label="VColor", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onVColor)
-        ui.button(label="Sweep", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSweep)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Etc:")
+                ui.button(label="Weight", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onWeightEditor)
+                ui.button(label="Skin", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSKin)
+                ui.button(label="Subdiv", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSubdiv)
+                ui.button(label="Transform", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onTransform)
 
-        ui.row_layout()
-        ui.header(label="Etc:")
-        ui.button(label="Skin", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSKin)
-        ui.button(label="Subdiv", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onSubdiv)
-        ui.button(label="Anim", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onAnim)
-        ui.button(label="Transform", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onTransform)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Misc:")
+                ui.button(label="Align", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onAlign)
+                ui.button(label="Primitive", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onPrimitive)
+                ui.button(label="Deform", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onDeform)
+                ui.button(label="Texture", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onTexture)
 
-        ui.row_layout()
-        ui.header(label="Misc:")
-        ui.button(label="Align", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onAlign)
-        ui.button(label="Primitive", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onPrimitive)
-        ui.button(label="Deform", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onDeform)
-        ui.button(label="Texture", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onTexture)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="")
+                ui.button(label="Line", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onLine)
+                ui.button(label="Anim", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onAnim)
 
-        ui.row_layout()
-        ui.header(label="")
-        ui.button(label="Line", width=ui.width(2.2), height=ui.height(self.common_button_height/2), c=self.onLine)
-        ui.end_layout()
+            ui.separator(height=ui.height(0.5))
 
-        ui.separator(height=ui.height(0.5))
+            with ui.row_layout():
+                ui.header(label="")
+                ui.button(label="Close All", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCloseAll)
+                ui.button(label="Reload All", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onReloadAll)
+                ui.button(label="Close", width=ui.width(4.4), height=ui.height(self.common_button_height), c=self.onClose)
 
-        ui.row_layout()
-        ui.header(label="")
-        ui.button(label="Close All", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onCloseAll)
-        ui.button(label="Reload All", width=ui.width(2.2), height=ui.height(self.common_button_height), c=self.onReloadAll)
-        ui.button(label="Close", width=ui.width(4.4), height=ui.height(self.common_button_height), c=self.onClose)
-        ui.end_layout()
+    def _reset_window_pref(self, module):
+        """Alt が押されていればツールのウィンドウを閉じて windowPref を削除する"""
+        if not ui.is_alt():
+            return
 
-        ui.end_layout()
+        name = module.window_name
+        if cmds.window(name, exists=True):
+            cmds.deleteUI(name, window=True)
+
+        if cmds.windowPref(name, exists=True):
+            cmds.windowPref(name, remove=True)
 
     def onMirror(self, *args):
         """"""
         import nnmirror.core
+        self._reset_window_pref(nnmirror.core)
         nnmirror.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -167,6 +158,7 @@ class NN_ToolWindow(object):
     def onUV(self, *args):
         """"""
         import nnuvtoolkit.core
+        self._reset_window_pref(nnuvtoolkit.core)
         nnuvtoolkit.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -174,13 +166,23 @@ class NN_ToolWindow(object):
     def onCamera(self, *args):
         """"""
         import nncamera.core
+        self._reset_window_pref(nncamera.core)
         nncamera.core.main()
+        if not ui.is_shift():
+            cmds.deleteUI(self.window, window=True)
+
+    def onOutliner(self, *args):
+        """"""
+        import nnoutliner.core
+        self._reset_window_pref(nnoutliner.core)
+        nnoutliner.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
 
     def onRingWidth(self, *args):
         """"""
         import nnringwidth.core
+        self._reset_window_pref(nnringwidth.core)
         nnringwidth.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -188,6 +190,7 @@ class NN_ToolWindow(object):
     def onCurve(self, *args):
         """"""
         import nncurve.core
+        self._reset_window_pref(nncurve.core)
         nncurve.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -195,6 +198,7 @@ class NN_ToolWindow(object):
     def onSimplify(self, *args):
         """"""
         import nnsimplify.core
+        self._reset_window_pref(nnsimplify.core)
         nnsimplify.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -202,6 +206,7 @@ class NN_ToolWindow(object):
     def onStraighten(self, *args):
         """"""
         import nnstraighten.core
+        self._reset_window_pref(nnstraighten.core)
         nnstraighten.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -209,6 +214,7 @@ class NN_ToolWindow(object):
     def onAlign(self, *args):
         """"""
         import nnalign.core
+        self._reset_window_pref(nnalign.core)
         nnalign.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -216,6 +222,7 @@ class NN_ToolWindow(object):
     def onPrimitive(self, *args):
         """"""
         import nnprimitive.core
+        self._reset_window_pref(nnprimitive.core)
         nnprimitive.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -223,6 +230,7 @@ class NN_ToolWindow(object):
     def onDeform(self, *args):
         """"""
         import nndeform.core
+        self._reset_window_pref(nndeform.core)
         nndeform.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -230,6 +238,7 @@ class NN_ToolWindow(object):
     def onTexture(self, *args):
         """"""
         import nntexture.core
+        self._reset_window_pref(nntexture.core)
         nntexture.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -237,6 +246,7 @@ class NN_ToolWindow(object):
     def onLine(self, *args):
         """"""
         import nnline.core
+        self._reset_window_pref(nnline.core)
         nnline.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -244,6 +254,7 @@ class NN_ToolWindow(object):
     def onLattice(self, *args):
         """"""
         import nnlattice.core
+        self._reset_window_pref(nnlattice.core)
         nnlattice.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -251,6 +262,7 @@ class NN_ToolWindow(object):
     def onNormal(self, *args):
         """"""
         import nnnormal.core
+        self._reset_window_pref(nnnormal.core)
         nnnormal.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -258,6 +270,7 @@ class NN_ToolWindow(object):
     def onVColor(self, *args):
         """"""
         import nnvcolor.core
+        self._reset_window_pref(nnvcolor.core)
         nnvcolor.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -265,6 +278,7 @@ class NN_ToolWindow(object):
     def onSweep(self, *args):
         """"""
         import nnsweep.core
+        self._reset_window_pref(nnsweep.core)
         nnsweep.core.main()        
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -272,6 +286,7 @@ class NN_ToolWindow(object):
     def onSKin(self, *args):
         """"""
         import nnskin.core
+        self._reset_window_pref(nnskin.core)
         nnskin.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -279,6 +294,7 @@ class NN_ToolWindow(object):
     def onSubdiv(self, *args):
         """"""
         import nnsubdiv.core
+        self._reset_window_pref(nnsubdiv.core)
         nnsubdiv.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -286,13 +302,23 @@ class NN_ToolWindow(object):
     def onAnim(self, *args):
         """"""
         import nnanim.core
+        self._reset_window_pref(nnanim.core)
         nnanim.core.main()
+        if not ui.is_shift():
+            cmds.deleteUI(self.window, window=True)
+
+    def onWeightEditor(self, *args):
+        """"""
+        import nnweighteditor.core
+        self._reset_window_pref(nnweighteditor.core)
+        nnweighteditor.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
 
     def onTransform(self, *args):
         """"""
         import nntransform.core
+        self._reset_window_pref(nntransform.core)
         nntransform.core.main()
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)
@@ -300,9 +326,18 @@ class NN_ToolWindow(object):
     def onCloseAll(self, *args):
         """全ての NNTools ダイアログを閉じる"""
         for module_name in self.all_modules:
-            module = __import__(module_name)
+            try:
+                # Reload All で sys.modules から消えた後はパッケージだけでは core が属性に無いので、core まで import する
+                module = __import__(module_name + ".core")
+            except ImportError as e:
+                cmds.warning("%s を読み込めません: %s" % (module_name, e))
+                continue
 
             try:
+                # ランチャー自身は Shift の有無に従って最後に閉じる
+                if module.core.window_name == self.window:
+                    continue
+
                 if cmds.window(module.core.window_name, exists=True):
                     cmds.deleteUI(module.core.window_name, window=True)
             except Exception as e:
@@ -314,19 +349,17 @@ class NN_ToolWindow(object):
                 cmds.deleteUI(self.window, window=True)
 
     def onReloadAll(self, *args):
-        """全ての NNTools のモジュールをリロードする"""
-        for module_name in self.all_modules:
-            print("reload %s" % module_name)
-            module = __import__(module_name)
+        """全ての NNTools のモジュールをリロードする
 
-            if sys.version_info.major >= 3:
-                if hasattr(module, "core"):
-                    importlib.reload(module.core)
-                else:
-                    print("%s has no attribute 'core'" % module_name)
+        パッケージとそのサブモジュールを sys.modules から削除し、次回の import で読み直させる。
+        各モジュール内で import しているモジュールも含めて更新するため、reload ではなく削除する。
+        """
+        packages = self.all_modules + ["nnutil", "nnmisc"]
 
-            else:
-                reload(module.core)
+        for module_name in list(sys.modules):
+            if any(module_name == p or module_name.startswith(p + ".") for p in packages):
+                print("reload %s" % module_name)
+                del sys.modules[module_name]
 
         if not ui.is_shift():
             cmds.deleteUI(self.window, window=True)

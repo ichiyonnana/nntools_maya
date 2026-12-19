@@ -33,73 +33,56 @@ class NN_ToolWindow(object):
         if cmds.window(self.window, exists=True):
             cmds.deleteUI(self.window, window=True)
 
-        # プリファレンスの有無による分岐
-        if cmds.windowPref(self.window, exists=True):
-            # ウィンドウのプリファレンスがあれば位置だけ保存して削除
-            position = cmds.windowPref(self.window, q=True, topLeftCorner=True)
-            cmds.windowPref(self.window, remove=True)
-
-            # 前回位置に指定したサイズで表示
-            self.window = cmds.window(
-                self.window,
-                t=self.title,
-                widthHeight=self.size,
-                sizeable=False,
-                maximizeButton=False,
-                minimizeButton=False,
-                resizeToFitChildren=True,
-                topLeftCorner=position
-            )
-
-        else:
-            # プリファレンスがなければデフォルト位置に指定サイズで表示
-            self.window = cmds.window(
-                self.window,
-                t=self.title,
-                widthHeight=self.size,
-                sizeable=False,
-                maximizeButton=False,
-                minimizeButton=False,
-                resizeToFitChildren=True
-            )
+        self.window = cmds.window(
+            self.window,
+            t=self.title,
+            widthHeight=self.size,
+            sizeable=False,
+            maximizeButton=False,
+            minimizeButton=False,
+            resizeToFitChildren=True
+        )
 
         self.layout()
         cmds.showWindow(self.window)
 
     def layout(self):
         """UI レイアウト."""
-        ui.column_layout()
+        with ui.column_layout():
+            with ui.row_layout():
+                ui.header(label="Node")
+                ui.button(label="Create", c=self.on_create_node)
+                ui.button(label="Select", c=self.on_select_node)
 
-        ui.row_layout()
-        ui.header(label="Node")
-        ui.button(label="Create", c=self.on_create_node)
-        ui.button(label="Select", c=self.on_select_node)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Display")
+                ui.button(label="Enable", c=self.on_enable_line_display)
+                ui.button(label="Disable", c=self.on_disable_line_display)
 
-        ui.row_layout()
-        ui.header(label="Display")
-        ui.button(label="Enable", c=self.on_enable_line_display)
-        ui.button(label="Disable", c=self.on_disable_line_display)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Style")
+                self.eb_line_width = ui.eb_float(v=4.0, width=ui.width(2), cc=self.on_change_line_width)
+                self.cs_line_color = cmds.colorSliderGrp(rgb=(0.0, 0.0, 0.0), width=ui.width(2), changeCommand=self.on_change_line_color)
 
-        ui.row_layout()
-        ui.header(label="Set")
-        self.eb_set_name = ui.eb_text(text="")
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Set")
+                self.eb_set_name = ui.eb_text(text="", width=ui.width(4))
 
-        ui.row_layout()
-        ui.header(label="Edge")
-        ui.button(label="Add", c=self.on_add_component)
-        ui.button(label="Remove", c=self.on_remove_component)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Edge")
+                ui.button(label="Add", c=self.on_add_component)
+                ui.button(label="Remove", c=self.on_remove_component)
 
-        ui.row_layout()
-        ui.header(label="Options")
-        ui.button(label="X-Ray Component", c=self.on_toggle_xray_component)
-        ui.end_layout()
+            with ui.row_layout():
+                ui.header(label="Options")
+                ui.button(label="X-Ray Component", c=self.on_toggle_xray_component)
+
+            with ui.row_layout():
+                ui.header(label="Func")
+                ui.button(label="Cleanup Set", c=self.on_cleanup_set)
 
     def _get_set_name(self):
-        return self.eb_set_name.getText()
+        return ui.get_value(self.eb_set_name)
 
     def _ensure_set(self, set_name):
         """セットが存在しなければ空セットを作成する"""
@@ -118,14 +101,19 @@ class NN_ToolWindow(object):
         existing = cmds.ls(type="previewObjectSet")
         if existing:
             set_name = cmds.getAttr(existing[0] + ".setName")
-            self.eb_set_name.setText(set_name)
+            ui.set_value(self.eb_set_name, set_name)
             return
 
-        node = cmds.createNode("previewObjectSet")
+        transform = cmds.createNode("transform", name="previewObjectSet")
+        node = cmds.createNode("previewObjectSet", name="previewObjectSetShape", parent=transform)
+
+        for attr in ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"]:
+            cmds.setAttr(transform + "." + attr, lock=True)
+
         cmds.setAttr(node + ".overrideEnabled", 1)
         cmds.setAttr(node + ".overrideDisplayType", 2)  # 2 = Reference
         set_name = cmds.getAttr(node + ".setName")
-        self.eb_set_name.setText(set_name)
+        ui.set_value(self.eb_set_name, set_name)
 
     def on_select_node(self, *_):
         """すべての previewObjectSet ノードを選択する。"""
@@ -182,6 +170,18 @@ class NN_ToolWindow(object):
         for node in cmds.ls(type="previewObjectSet"):
             cmds.setAttr(node + ".display", 0)
 
+    def on_change_line_width(self, *_):
+        """シーン中のすべての previewObjectSet の lineWidth を変更する。"""
+        line_width = ui.get_value(self.eb_line_width)
+        for node in cmds.ls(type="previewObjectSet"):
+            cmds.setAttr(node + ".lineWidth", line_width)
+
+    def on_change_line_color(self, *_):
+        """シーン中のすべての previewObjectSet の lineColor を変更する。"""
+        r, g, b = cmds.colorSliderGrp(self.cs_line_color, q=True, rgb=True)
+        for node in cmds.ls(type="previewObjectSet"):
+            cmds.setAttr(node + ".lineColor", r, g, b, type="float3")
+
     def on_toggle_xray_component(self, *_):
         """全モデルパネルの X-Ray Active Components をトグルする。"""
         panels = cmds.getPanel(type="modelPanel")
@@ -190,6 +190,14 @@ class NN_ToolWindow(object):
         current = cmds.modelEditor(panels[0], q=True, activeComponentsXray=True)
         for panel in panels:
             cmds.modelEditor(panel, e=True, activeComponentsXray=(not current))
+
+    def on_cleanup_set(self, *_):
+        """セット内のエッジ以外のメンバーをセットから除外する。"""
+        set_name = self._get_set_name()
+        if not set_name or not cmds.objExists(set_name):
+            return
+
+        self._remove_non_edges(set_name)
 
 
 def main():

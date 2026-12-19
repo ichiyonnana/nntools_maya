@@ -107,102 +107,70 @@ class NN_ToolWindow(object):
         if cmds.window(self.window, exists=True):
             cmds.deleteUI(self.window, window=True)
 
-        # プリファレンスの有無による分岐
-        if cmds.windowPref(self.window, exists=True):
-            # ウィンドウのプリファレンスがあれば位置だけ保存して削除
-            position = cmds.windowPref(self.window, q=True, topLeftCorner=True)
-            cmds.windowPref(self.window, remove=True)
-
-            # 前回位置に指定したサイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                topLeftCorner=position,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
-
-        else:
-            # プリファレンスがなければデフォルト位置に指定サイズで表示
-            cmds.window(
-                self.window,
-                t=self.title,
-                maximizeButton=False,
-                minimizeButton=False,
-                widthHeight=self.size,
-                sizeable=False,
-                resizeToFitChildren=True
-                )
+        cmds.window(
+            self.window,
+            t=self.title,
+            maximizeButton=False,
+            minimizeButton=False,
+            widthHeight=self.size,
+            sizeable=False,
+            resizeToFitChildren=True
+            )
 
         self.layout()
         self.onUpdateCameraList()
         cmds.showWindow(self.window)
 
     def layout(self):
-        ui.column_layout()
+        with ui.column_layout():
+            with ui.row_layout():
 
-        ui.row_layout()
+                # 左ペイン
+                with ui.column_layout():
+                    with ui.row_layout():
+                        ui.button(label="Update", c=self.onUpdateCameraList)
+                        ui.button(label="Select", c=self.onSelectCameraObject)
+                        ui.button(label="Lock", c=self.onLockCamera, dgc=self.onUnLockCamera, annotation="L: Lock\nM: Unlock")
+                    self.camera_list = cmds.textScrollList(
+                                                                numberOfRows=20,
+                                                                allowMultiSelection=False,
+                                                                append=[""],
+                                                                selectIndexedItem=1,
+                                                                showIndexedItem=1,
+                                                                selectCommand=self.onClickCameraListItem,
+                                                                doubleClickCommand=self.onDoubleClickCameraListItem,
+                                                                height=ui.height(10)
+                                                                )
 
-        # 左ペイン
-        ui.column_layout()
-        ui.row_layout()
-        ui.button(label="Update", c=self.onUpdateCameraList)
-        ui.button(label="Select", c=self.onSelectCameraObject)
-        ui.button(label="Lock", c=self.onLockCamera, dgc=self.onUnLockCamera, annotation="L: Lock\nM: Unlock")
-        ui.end_layout()
-        self.camera_list = cmds.textScrollList(
-                                                    numberOfRows=20,
-                                                    allowMultiSelection=False,
-                                                    append=[""],
-                                                    selectIndexedItem=1,
-                                                    showIndexedItem=1,
-                                                    selectCommand=self.onClickCameraListItem,
-                                                    doubleClickCommand=self.onDoubleClickCameraListItem,
-                                                    height=ui.height(10)
-                                                    )
-        ui.end_layout()
+                # 右ペイン
+                with ui.column_layout():
+                    with ui.row_layout():
+                        ui.button(label="Lock", c=self.onLockImageplane, dgc=self.onUnLockImageplane, annotation="L: Lock\nM: Unlock")
+                        ui.button(label="Dup", c=self.onDuplicateImageplane)
+                        ui.button(label="Edit", c=self.onEditImage, dgc=self.onSetImageEditor, annotation="L: Launch Editor\nM: Set Editor Path")
+                    self.item_list = cmds.textScrollList(
+                                                                numberOfRows=20,
+                                                                allowMultiSelection=True,
+                                                                append=[""],
+                                                                selectIndexedItem=1,
+                                                                selectCommand=self.onClickImageplaneListItem,
+                                                                doubleClickCommand=self.onDoubleClickImageplaneListItem,
+                                                                height=ui.height(10)
+                                                                )
 
-        # 右ペイン
-        ui.column_layout()
-        ui.row_layout()
-        ui.button(label="Lock", c=self.onLockImageplane, dgc=self.onUnLockImageplane, annotation="L: Lock\nM: Unlock")
-        ui.button(label="Dup", c=self.onDuplicateImageplane)
-        ui.button(label="Edit", c=self.onEditImage, dgc=self.onSetImageEditor, annotation="L: Launch Editor\nM: Set Editor Path")
-        ui.end_layout()
-        self.item_list = cmds.textScrollList(
-                                                    numberOfRows=20,
-                                                    allowMultiSelection=True,
-                                                    append=[""],
-                                                    selectIndexedItem=1,
-                                                    selectCommand=self.onClickImageplaneListItem,
-                                                    doubleClickCommand=self.onDoubleClickImageplaneListItem,
-                                                    height=ui.height(10)
-                                                    )
-        ui.end_layout()
+            with ui.row_layout():
+                ui.button(label="TearOff", c=self.onTearOff)
+                ui.button(label="Toggle Display", c=self.onToggleDisplay)
+                ui.button(label="Hide Camera", c=self.onHideCamera)
 
-        ui.end_layout()
+            with ui.row_layout():
+                ui.button(label="Fix Panel", c=self.onFixPanel)
+                self.cb_fix_target = ui.check_box(label="Fix Panel")
 
-        ui.row_layout()
-        ui.button(label="TearOff", c=self.onTearOff)
-        ui.button(label="Toggle Display", c=self.onToggleDisplay)
-        ui.button(label="Hide Camera", c=self.onHideCamera)
-        ui.end_layout()
-
-        ui.row_layout()
-        ui.button(label="Fix Panel", c=self.onFixPanel)
-        self.cb_fix_target = ui.check_box(label="Fix Panel")
-        ui.end_layout()
-
-        ui.row_layout()
-        ui.button(label="LookThrough Parent", c=self.onLookThroughParent)
-        ui.button(label="Create ImagePlane", c=self.onCreateImageplane)
-        ui.button(label="Create from All Images", c=self.onCreatefromAllImages)
-        ui.end_layout()
-
-        ui.end_layout()
+            with ui.row_layout():
+                ui.button(label="LookThrough Parent", c=self.onLookThroughParent)
+                ui.button(label="Create ImagePlane", c=self.onCreateImageplane)
+                ui.button(label="Create from All Images", c=self.onCreatefromAllImages)
 
     def get_selected_camera_item(self):
         """カメラリストUIで選択されているカメラの ListItem オブジェクトを返す"""
@@ -279,7 +247,7 @@ class NN_ToolWindow(object):
         """カメラリストアイテムのクリックのハンドラ｡子供のリストを更新する"""
         camera = self.get_selected_camera_item().content
         camera_trs = cmds.listRelatives(camera, parent=True, fullPath=True)[0]
-        all_imageplanes = cmds.listRelatives(camera_trs, ad=True, type="imagePlane") or []
+        all_imageplanes = cmds.listRelatives(camera_trs, ad=True, type="imagePlane", fullPath=True) or []
 
         visible_indices = [i+1 for i, x in enumerate(all_imageplanes) if cmds.getAttr(x + ".visibility")]
 
@@ -321,7 +289,7 @@ class NN_ToolWindow(object):
             cmds.setAttr(imageplane + ".visibility", True)
 
             # 親トランスフォームノードのビジビリティ変更
-            imageplane_trs = cmds.listRelatives(imageplane, parent=True)[0]
+            imageplane_trs = cmds.listRelatives(imageplane, parent=True, fullPath=True)[0]
             if index in selected_indices:
                 cmds.setAttr(imageplane_trs + ".visibility", True)
             else:
@@ -347,7 +315,7 @@ class NN_ToolWindow(object):
 
         for imageplane_item in imageplane_items:
             imageplane = imageplane_item.content
-            imageplane_trs = cmds.listRelatives(imageplane, parent=True)[0]
+            imageplane_trs = cmds.listRelatives(imageplane, parent=True, fullPath=True)[0]
             cmds.select(imageplane_trs, add=True)
 
     def onDuplicateImageplane(self, *args):
@@ -377,7 +345,7 @@ class NN_ToolWindow(object):
         camera = self.get_selected_camera_item()
 
         if camera:
-            camera_trs = cmds.listRelatives(camera.content, parent=True)[0]
+            camera_trs = cmds.listRelatives(camera.content, parent=True, fullPath=True)[0]
             cmds.setAttr(camera_trs + ".translateX", lock=True)
             cmds.setAttr(camera_trs + ".translateY", lock=True)
             cmds.setAttr(camera_trs + ".translateZ", lock=True)
@@ -393,7 +361,7 @@ class NN_ToolWindow(object):
         camera = self.get_selected_camera_item()
 
         if camera:
-            camera_trs = cmds.listRelatives(camera.content, parent=True)[0]
+            camera_trs = cmds.listRelatives(camera.content, parent=True, fullPath=True)[0]
             cmds.setAttr(camera_trs + ".translateX", lock=False)
             cmds.setAttr(camera_trs + ".translateY", lock=False)
             cmds.setAttr(camera_trs + ".translateZ", lock=False)
@@ -409,7 +377,7 @@ class NN_ToolWindow(object):
         imageplanes = self.get_selected_imageplane_items()
 
         for imageplane in imageplanes:
-            imageplane_trs = cmds.listRelatives(imageplane.content, parent=True)[0]
+            imageplane_trs = cmds.listRelatives(imageplane.content, parent=True, fullPath=True)[0]
             cmds.setAttr(imageplane_trs + ".translateX", lock=True)
             cmds.setAttr(imageplane_trs + ".translateY", lock=True)
             cmds.setAttr(imageplane_trs + ".translateZ", lock=True)
@@ -424,7 +392,7 @@ class NN_ToolWindow(object):
         imageplanes = self.get_selected_imageplane_items()
 
         for imageplane in imageplanes:
-            imageplane_trs = cmds.listRelatives(imageplane.content, parent=True)[0]
+            imageplane_trs = cmds.listRelatives(imageplane.content, parent=True, fullPath=True)[0]
             cmds.setAttr(imageplane_trs + ".translateX", lock=False)
             cmds.setAttr(imageplane_trs + ".translateY", lock=False)
             cmds.setAttr(imageplane_trs + ".translateZ", lock=False)
@@ -438,12 +406,24 @@ class NN_ToolWindow(object):
     def onToggleDisplay(self, *args):
         """シーン内のすべてのイメージプレーンの Display モード (lokking through camera / in all views) をトグルする"""
         ips = cmds.ls(type="imagePlane")
-        current = ips[0].displayOnlyIfCurrent.get()
+
+        if not ips:
+            return
+
+        # シーンの最初のイメージプレーンの Display モードを取得し、反転させた値を全てのイメージプレーンに設定する
+        current = cmds.getAttr(f"{ips[0]}.displayOnlyIfCurrent")
 
         for ip in ips:
-            print(ip.name())
-            ip.displayOnlyIfCurrent.set(not current)
-            print(ip.displayOnlyIfCurrent.get())
+            print(ip)
+
+            # リファレンスのイメージプレーンなど変更できないものはスキップする
+            try:
+                cmds.setAttr(f"{ip}.displayOnlyIfCurrent", not current)
+            except RuntimeError as e:
+                cmds.warning(f"{ip}: {e}")
+                continue
+
+            print(cmds.getAttr(f"{ip}.displayOnlyIfCurrent"))
 
         cmds.select(ips)
 
@@ -470,11 +450,16 @@ class NN_ToolWindow(object):
             camera_shape = get_parent_camera(ip_shape)
 
             if camera_shape:
-                # cmds.disconnectAttr(ip_shape + ".lookThroughCamera")
-                cmds.setAttr(ip_shape + ".displayOnlyIfCurrent", True)
-                cmds.connectAttr(camera_shape + ".message", ip_shape + ".lookThroughCamera", force=True)
+                # リファレンスのイメージプレーンなど変更できないものはスキップする
+                try:
+                    # cmds.disconnectAttr(ip_shape + ".lookThroughCamera")
+                    cmds.setAttr(ip_shape + ".displayOnlyIfCurrent", True)
+                    cmds.connectAttr(camera_shape + ".message", ip_shape + ".lookThroughCamera", force=True)
 
-                cmds.imagePlane(ip_shape, e=True, lookThrough=camera_shape, showInAllViews=False)
+                    cmds.imagePlane(ip_shape, e=True, lookThrough=camera_shape, showInAllViews=False)
+
+                except RuntimeError as e:
+                    cmds.warning(f"{ip_shape}: {e}")
 
     def onCreateImageplane(self, *args):
         """"""
