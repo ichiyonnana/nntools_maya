@@ -580,6 +580,55 @@ def get_influenced_vertices(obj, influences):
     return [v for v in range(vertex_count) if any(weights[v * influence_count + c] != 0.0 for c in columns)]
 
 
+def _find_vertices_by_weights(obj, vertex_indices, is_target):
+    """指定した頂点のうち、ウェイトが条件を満たす頂点を取得する
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 調べる頂点のインデックス
+        is_target (function): 1 頂点分のウェイトのリストを受け取り、条件を満たせば True を返す関数
+
+    Returns:
+        list[int]: 条件を満たす頂点のインデックス
+    """
+    dp_obj, fn_skin = _get_skin_function_set(obj)
+    fn_comp = om.MFnSingleIndexedComponent()
+    vtx_comp = fn_comp.create(om.MFn.kMeshVertComponent)
+    fn_comp.addElements(vertex_indices)
+
+    weights, influence_count = fn_skin.getWeights(dp_obj, vtx_comp)
+    weights = list(weights)
+
+    return [v for i, v in enumerate(fn_comp.getElements()) if is_target(weights[i * influence_count:(i + 1) * influence_count])]
+
+
+def get_over_limit_vertices(obj, vertex_indices, max_count=LIMIT_COUNT):
+    """指定した頂点のうち、ウェイトを持つインフルエンスの数が max_count を超えている頂点を取得する
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 調べる頂点のインデックス
+        max_count (int, optional): インフルエンス数の上限. Defaults to LIMIT_COUNT.
+
+    Returns:
+        list[int]: 上限を超えている頂点のインデックス
+    """
+    return _find_vertices_by_weights(obj, vertex_indices, lambda row: sum(1 for w in row if w != 0.0) > max_count)
+
+
+def get_unnormalized_vertices(obj, vertex_indices):
+    """指定した頂点のうち、ウェイトの合計が 1.0 でない頂点を取得する. PRUNE_THRESHOLD 未満のずれは誤差とみなす
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 調べる頂点のインデックス
+
+    Returns:
+        list[int]: 正規化されていない頂点のインデックス
+    """
+    return _find_vertices_by_weights(obj, vertex_indices, lambda row: abs(sum(row) - 1.0) >= PRUNE_THRESHOLD)
+
+
 def _get_ancestor_joints(node):
     """祖先のジョイントを親に近い順に取得する。間にジョイント以外のノードがあっても辿る
 
@@ -3510,6 +3559,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             button = QPushButton(label)
             button.clicked.connect(handler)
+
+            if label == "Limit":
+                button.setToolTip("Shift クリックで、インフルエンス数が超えている頂点を選択します")
+
             round_row.addWidget(button, 1)
             value_edit.setFixedWidth(value_edit.fontMetrics().horizontalAdvance("000") + round(12 * scale))
             round_row.addWidget(value_edit)
@@ -3518,6 +3571,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         normalize_button = QPushButton("Normalize")
         normalize_button.clicked.connect(self.on_normalize)
+        normalize_button.setToolTip("Shift クリックで、ウェイトの合計が 1.0 でない頂点を選択します")
         column.addWidget(normalize_button)
 
         self.cb_round_after_edit = QCheckBox("編集後にRound")
@@ -4407,6 +4461,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """選択頂点で、ウェイトを持つインフルエンスの数を Limit の数以内に収める. 正規化しない以外なら正規化する.
 
         オブジェクトだけを選択している場合は全頂点を対象にする。
+        Shift クリックではウェイトを変更せず、Limit の数を超えている頂点を選択する。
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -4421,6 +4476,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
 
         if not vertex_indices:
+
+            return
+
+        if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            over_limit_indices = get_over_limit_vertices(obj, vertex_indices, self.get_limit_count())
+
+            if over_limit_indices:
+                self.select_object_vertices(obj, over_limit_indices)
+            else:
+                cmds.warning("インフルエンス数が %d を超えている頂点はありません" % self.get_limit_count())
 
             return
 
@@ -4437,6 +4502,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         """選択頂点のウェイトを正規化する.
 
         オブジェクトだけを選択している場合は全頂点を対象にする。
+        Shift クリックではウェイトを変更せず、ウェイトの合計が 1.0 でない頂点を選択する。
 
         Args:
             *args: Qt のシグナルから渡される引数。使わない
@@ -4451,6 +4517,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
 
         if not vertex_indices:
+
+            return
+
+        if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            unnormalized_indices = get_unnormalized_vertices(obj, vertex_indices)
+
+            if unnormalized_indices:
+                self.select_object_vertices(obj, unnormalized_indices)
+            else:
+                cmds.warning("ウェイトの合計が 1.0 でない頂点はありません")
 
             return
 
