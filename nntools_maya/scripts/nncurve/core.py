@@ -32,6 +32,9 @@ curve_prefix = "NNAEOC_Curve"
 # エッジ列をカーブに保存する際のカスタムアトリビュート名
 attr_name = "dst_edges"
 
+# Fit で変化させる成分を保存する optionVar 名のプリフィックス。後ろに x, y, z が付く
+option_axis_prefix = "NN_Curve_axis_"
+
 
 def printd(description, message):
     if DEBUG:
@@ -107,12 +110,13 @@ def makeCurve(edges, n=4):
     return [curve, edges]
 
 
-def alignEdgesOnCurve(edges, curve, equalize_mode=False, surface_constraint=False, preserve_uv=False, n=4, edge_constraint=False):
+def alignEdgesOnCurve(edges, curve, equalize_mode=False, surface_constraint=False, preserve_uv=False, n=4, edge_constraint=False, axes="xyz"):
     """
     edges 編集するエッジ
     curve 整形に使用するカーブ
     equalize_mode Trueなら頂点をカーブ上に均等配置する, False なら元のエッジの長さの比率を維持する
     edge_constraint Trueならエッジに拘束して移動する, surface_constraint が True なら無視する
+    axes 変化させるワールド座標の成分, "x" や "xz" のように指定する. 含まれない成分は元の値を維持する
     """
     if surface_constraint:
         xformConstraint = "surface"
@@ -162,6 +166,10 @@ def alignEdgesOnCurve(edges, curve, equalize_mode=False, surface_constraint=Fals
 
     # 実際のコンポーネント移動
     for i in range(len(sorted_vts)):
+        if axes != "xyz":
+            current_position = nu.get_vtx_coord(sorted_vts[i])
+            new_positions[i] = [new if axis in axes else current for axis, new, current in zip("xyz", new_positions[i], current_position)]
+
         cmds.move(*new_positions[i], sorted_vts[i], ws=True, absolute=True, xformConstraint=xformConstraint, preserveUV=preserve_uv)
 
     cmds.delete(target_curve)
@@ -278,6 +286,11 @@ class NN_ToolWindow(object):
                 self.transform_options.constraint_check_box("surface", label="Surface Constraint")
                 self.transform_options.constraint_check_box("edge", label="Edge Constraint")
 
+            with ui.row_layout():
+                ui.header(label="")
+                for axis in "xyz":
+                    ui.check_box(label=axis, v=axis in self._get_axes(), cc=lambda value, axis=axis: cmds.optionVar(intValue=(option_axis_prefix + axis, int(value))), width=ui.width(1.5))
+
             ui.separator(width=window_width)
 
             with ui.row_layout():
@@ -302,6 +315,14 @@ class NN_ToolWindow(object):
                 ui.button(label="Show Curve [off]", c=self.onShowCurve, dgc=self.onHideCurve, width=ui.width(3.8))
 
             ui.separator(width=window_width)
+
+    def _get_axes(self):
+        """Fit で変化させる成分を取得する
+
+        Returns:
+            str: 有効な成分を並べた文字列。保存されていない成分は有効とする
+        """
+        return "".join(axis for axis in "xyz" if not cmds.optionVar(exists=option_axis_prefix + axis) or cmds.optionVar(q=option_axis_prefix + axis))
 
     def onSetEqualize(self, *args):
         pass
@@ -428,7 +449,7 @@ class NN_ToolWindow(object):
         preserve_uv = self.transform_options.preserve_uv
 
         n = int(cmds.textField(self.tx_rebuild_resolution, q=True, tx=True))
-        alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge")
+        alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge", axes=self._get_axes())
 
         # Alt 押下時は削除
         if ui.is_alt():
@@ -448,7 +469,7 @@ class NN_ToolWindow(object):
                 equalize_mode = cmds.checkBox(self.cb_equalize, q=True, v=True)
                 constraint = self.transform_options.constraint
                 preserve_uv = self.transform_options.preserve_uv
-                alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge")
+                alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge", axes=self._get_axes())
 
 
         cmds.select(select_objects)
@@ -470,7 +491,7 @@ class NN_ToolWindow(object):
                 equalize_mode = cmds.checkBox(self.cb_equalize, q=True, v=True)
                 constraint = self.transform_options.constraint
                 preserve_uv = self.transform_options.preserve_uv
-                alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge")
+                alignEdgesOnCurve(edges, curve_str, equalize_mode, constraint == "surface", preserve_uv, edge_constraint=constraint == "edge", axes=self._get_axes())
 
 
     def onReMakeCurve(self, *args):
