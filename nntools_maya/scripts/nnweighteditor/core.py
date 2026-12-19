@@ -2696,10 +2696,8 @@ class LevelsDialog(QDialog):
         self.tool = tool
         self.on_closed = on_closed
 
-        # 対象のオブジェクト・頂点と、取得したときのウェイト (_backup_weights の返り値)
-        self.obj = None
-        self.vertex_indices = []
-        self.backup = None
+        # (対象のオブジェクト, 頂点のインデックス, 取得したときのウェイト (_backup_weights の返り値)) のリスト
+        self.targets = []
 
         # レベル補正をかけたウェイトを書き込んでいて、取得したときのウェイトと異なれば True
         self.is_previewing = False
@@ -2851,8 +2849,8 @@ class LevelsDialog(QDialog):
     def acquire(self, selected_influences):
         """選択頂点とそのウェイトを取得し直して保持する. スライダーは初期値に戻す.
 
-        オブジェクトだけを選択していれば全頂点を対象にする。複数のオブジェクトを選択していれば先頭だけを対象にし、警告を出す。
-        リストには対象の頂点に 0 より大きいウェイトを持つインフルエンスを並べ、selected_influences にあるものを選択する。
+        オブジェクトだけを選択していれば全頂点を対象にする。複数のオブジェクトを選択していれば、すべてを対象にする。
+        リストには、どれかのオブジェクトの対象の頂点に 0 より大きいウェイトを持つインフルエンスを並べ、selected_influences にあるものを選択する。
 
         Args:
             selected_influences (list[str]): リストで選択するインフルエンスのフルパス
@@ -2867,30 +2865,25 @@ class LevelsDialog(QDialog):
 
             return False
 
-        obj, vertex_indices = targets[0]
+        edit_targets = get_edit_targets(targets)
 
-        if vertex_indices is None:
-            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
-
-        if not vertex_indices:
+        if not edit_targets:
             cmds.warning("頂点が選択されていません")
 
             return False
 
-        if len(targets) > 1:
-            cmds.warning("レベル補正は先頭のオブジェクト %s だけを対象にします" % obj)
-
-        self.obj = obj
-        self.vertex_indices = sorted(set(vertex_indices))
-        self.backup = _backup_weights(obj)
+        self.targets = [(obj, vertex_indices, _backup_weights(obj)) for obj, vertex_indices in edit_targets]
         self.is_previewing = False
         self.is_preview_pending = False
         self.is_switch_pending = False
         self.reset_sliders()
 
-        backup_influences, backup_weights = self.backup
-        count = len(backup_influences)
-        weighted = [path for i, path in enumerate(backup_influences) if any(backup_weights[v * count + i] > 0.0 for v in self.vertex_indices)]
+        weighted = set()
+
+        for _, vertex_indices, (backup_influences, backup_weights) in self.targets:
+            count = len(backup_influences)
+            weighted.update(path for i, path in enumerate(backup_influences) if path not in weighted and any(backup_weights[v * count + i] > 0.0 for v in vertex_indices))
+
         names = sorted(((cmds.ls(path)[0], path) for path in weighted), key=lambda x: x[0].lower())
 
         # 選択の変更で切り替えを予約しないようにする
@@ -2961,7 +2954,7 @@ class LevelsDialog(QDialog):
 
             return
 
-        if self.is_previewing and self.obj is not None and cmds.objExists(self.obj):
+        if self.is_previewing and self.get_existing_targets():
             names = ", ".join(cmds.ls(self.target_influences) or self.target_influences)
             answer = cmds.confirmDialog(title="レベル補正", message="%s の編集を確定しますか?" % names, button=["確定", "リセット", "キャンセル"], defaultButton="確定", cancelButton="キャンセル", dismissString="キャンセル")
 
@@ -2973,17 +2966,24 @@ class LevelsDialog(QDialog):
             self.is_preview_pending = False
 
             if answer == "確定":
-                self.tool.commit_levels(self.obj, self.vertex_indices, self.target_influences, self.get_levels(), self.backup)
-                self.backup = _backup_weights(self.obj)
+                self.tool.commit_levels(self.get_existing_targets(), self.target_influences, self.get_levels())
+                self.targets = [(obj, vertex_indices, _backup_weights(obj)) for obj, vertex_indices, _ in self.get_existing_targets()]
             else:
-                with _without_undo():
-                    _restore_weights(self.obj, self.backup, self.vertex_indices)
+                self.tool.restore_levels(self.get_existing_targets(), self.target_influences)
 
             self.is_previewing = False
             self.reset_sliders()
 
         self.target_influences = influences
         self.schedule_preview()
+
+    def get_existing_targets(self):
+        """対象のうち、シーンに残っているオブジェクトのものを取得する.
+
+        Returns:
+            list[tuple[str, list[int], tuple[list[str], om.MDoubleArray]]]: self.targets と同じ形式のリスト
+        """
+        return [target for target in self.targets if cmds.objExists(target[0])]
 
     def schedule_preview(self, *args):
         """レベル補正をかけたウェイトの書き込みを予約する. ドラッグ中に何度呼ばれても 1 回にまとめる.
@@ -3010,22 +3010,25 @@ class LevelsDialog(QDialog):
 
         self.is_preview_pending = False
 
-        if self.obj is None or not cmds.objExists(self.obj):
+        targets = self.get_existing_targets()
+
+        if not targets:
 
             return
 
         levels = self.get_levels()
         influences = self.target_influences
 
-        with _without_undo():
-            if levels == DEFAULT_LEVELS or not influences:
-                if self.is_previewing:
-                    _restore_weights(self.obj, self.backup, self.vertex_indices)
+        if levels == DEFAULT_LEVELS or not influences:
+            if self.is_previewing:
+                self.tool.restore_levels(targets, influences)
 
-                self.is_previewing = False
-            else:
-                self.tool.apply_levels(self.obj, self.vertex_indices, influences, levels, self.backup, False)
-                self.is_previewing = True
+            self.is_previewing = False
+        else:
+            with _without_undo():
+                self.tool.apply_levels(targets, influences, levels, False)
+
+            self.is_previewing = True
 
     def on_reacquire(self, *args):
         """現在の選択頂点とウェイトを取得し直す. スライダーは初期値に戻し、リストの選択は同じインフルエンスがあれば残す.
@@ -3052,8 +3055,8 @@ class LevelsDialog(QDialog):
         """
         self.is_preview_pending = False
 
-        if self.obj is not None and cmds.objExists(self.obj) and self.is_previewing:
-            self.tool.commit_levels(self.obj, self.vertex_indices, self.target_influences, self.get_levels(), self.backup)
+        if self.is_previewing:
+            self.tool.commit_levels(self.get_existing_targets(), self.target_influences, self.get_levels())
 
         self.is_previewing = False
         self.is_confirmed = True
@@ -3068,9 +3071,8 @@ class LevelsDialog(QDialog):
         self.is_preview_pending = False
         self.is_switch_pending = False
 
-        if not self.is_confirmed and self.is_previewing and self.obj is not None and cmds.objExists(self.obj):
-            with _without_undo():
-                _restore_weights(self.obj, self.backup, self.vertex_indices)
+        if not self.is_confirmed and self.is_previewing:
+            self.tool.restore_levels(self.get_existing_targets(), self.target_influences)
 
         self.is_previewing = False
         self.on_closed()
@@ -4435,12 +4437,13 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         edited_weights_by_object = {}
 
         for obj, vertex_indices in edit_targets:
+            # 編集しないオブジェクトも揃えないと、表の更新で正規化対象が全部に戻る
+            self.disable_normalization_if_needed(obj)
             bound_influences = self.filter_bound_influences(obj, influences)
 
             if not bound_influences:
                 continue
 
-            self.disable_normalization_if_needed(obj)
             blend_ratios = None
             soft_weights = soft_weights_by_object.get(obj)
 
@@ -4511,45 +4514,79 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.levels_dialog = None
         self.update_table()
 
-    def apply_levels(self, obj, vertex_indices, influences, levels, base_weights, undoable):
+    def apply_levels(self, targets, influences, levels, undoable):
         """保持しておいたウェイトにレベル補正をかけて書き込む. 正規化対象・ロック・編集後にRound は UI に従う.
 
+        一部のオブジェクトにだけバインドされているインフルエンスは、持っているオブジェクトだけで編集する。
+
         Args:
-            obj (str): skinCluster を持つメッシュのトランスフォーム
-            vertex_indices (list[int]): 対象の頂点のインデックス
+            targets (list[tuple[str, list[int], tuple[list[str], om.MDoubleArray]]]): (skinCluster を持つメッシュのトランスフォーム, 対象の頂点のインデックス,
+                レベル補正をかける前のウェイト (_backup_weights の返り値)) のリスト
             influences (list[str]): レベル補正をかけるインフルエンスのフルパス
             levels (tuple[float, float, float, float, float]): DEFAULT_LEVELS と同じ並びのレベル補正の値
-            base_weights (tuple[list[str], om.MDoubleArray]): レベル補正をかける前のウェイト。_backup_weights の返り値
             undoable (bool): False なら Undo できない書き込みにする
 
         Returns:
-            tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: edit_weights の返り値
+            tuple[bool, bool]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True, 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True)
         """
-        self.disable_normalization_if_needed(obj)
         normalize_mode = self.get_normalize_mode()
         normalize_joint = self.le_normalize_joint.text().strip()
         round_weights = self.cb_round_after_edit.isChecked()
+        any_limited = False
+        any_undistributed = False
 
-        return edit_weights(obj, vertex_indices, influences, EDIT_LEVELS, levels, normalize_mode, round_weights, normalize_joint, base_weights=base_weights, undoable=undoable, round_digits=self.get_round_digits())
+        for obj, vertex_indices, base_weights in targets:
+            # 編集しないオブジェクトも揃えないと、表の更新で正規化対象が全部に戻る
+            self.disable_normalization_if_needed(obj)
+            bound_influences = self.filter_bound_influences(obj, influences)
+
+            if not bound_influences:
+                continue
+
+            limited, undistributed, _ = edit_weights(
+                obj,
+                vertex_indices,
+                bound_influences,
+                EDIT_LEVELS,
+                levels,
+                normalize_mode,
+                round_weights,
+                normalize_joint,
+                base_weights=base_weights,
+                undoable=undoable,
+                round_digits=self.get_round_digits()
+                )
+            any_limited = any_limited or limited
+            any_undistributed = any_undistributed or undistributed
+
+        return any_limited, any_undistributed
+
+    def restore_levels(self, targets, influences):
+        """Undo に記録せずに書き込んだレベル補正を、保持しておいたウェイトに記録せず戻す. レベル補正をかけていないオブジェクトには書き込まない.
+
+        Args:
+            targets (list[tuple[str, list[int], tuple[list[str], om.MDoubleArray]]]): apply_levels に渡したものと同じ形式のリスト
+            influences (list[str]): レベル補正をかけたインフルエンスのフルパス
+        """
+        with _without_undo():
+            for obj, vertex_indices, base_weights in targets:
+                if self.filter_bound_influences(obj, influences):
+                    _restore_weights(obj, base_weights, vertex_indices)
 
     @deco.undo_chunk
-    def commit_levels(self, obj, vertex_indices, influences, levels, base_weights):
+    def commit_levels(self, targets, influences, levels):
         """レベル補正を Undo できる形で書き込む.
 
         スライダー操作中に Undo に記録せず書き込んだウェイトを、保持しておいたウェイトに記録せず戻してから書き込むので、
         Undo すると保持しておいたウェイトに戻る。
 
         Args:
-            obj (str): skinCluster を持つメッシュのトランスフォーム
-            vertex_indices (list[int]): 対象の頂点のインデックス
+            targets (list[tuple[str, list[int], tuple[list[str], om.MDoubleArray]]]): apply_levels に渡すものと同じ形式のリスト
             influences (list[str]): レベル補正をかけるインフルエンスのフルパス
             levels (tuple[float, float, float, float, float]): DEFAULT_LEVELS と同じ並びのレベル補正の値
-            base_weights (tuple[list[str], om.MDoubleArray]): レベル補正をかける前のウェイト。_backup_weights の返り値
         """
-        with _without_undo():
-            _restore_weights(obj, base_weights, vertex_indices)
-
-        limited, undistributed, _ = self.apply_levels(obj, vertex_indices, influences, levels, base_weights, True)
+        self.restore_levels(targets, influences)
+        limited, undistributed = self.apply_levels(targets, influences, levels, True)
         self.warn_edit_result(limited, undistributed, self.get_normalize_mode(), self.le_normalize_joint.text().strip())
         self.update_table()
 
@@ -5094,21 +5131,34 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
+        self.select_influenced_vertices(influences)
+
+    def select_influenced_vertices(self, influences):
+        """表示しているオブジェクトすべてで、インフルエンスのウェイトを持つ頂点を選択する.
+
+        Args:
+            influences (list[str]): インフルエンス名
+
+        Returns:
+            bool: 選択したら True。該当する頂点が無ければ警告を出して False を返し、選択は変えない
+        """
         targets = self.get_skinned_table_targets()
 
         if not targets:
             cmds.warning("skinCluster を持つメッシュが表示されていません")
 
-            return
+            return False
 
         indices_by_object = {obj: get_influenced_vertices(obj, influences) for obj, _ in targets}
 
         if not any(indices_by_object.values()):
             cmds.warning("ウェイトを持つ頂点がありません")
 
-            return
+            return False
 
         self.select_vertices(indices_by_object)
+
+        return True
 
     def select_vertices(self, indices_by_object):
         """メッシュをハイライトして頂点選択モードにし、指定した頂点を置き換え選択する.
@@ -5133,8 +5183,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     def on_levels_from_table(self, *args):
         """スプレッドシートで選択しているインフルエンスの影響頂点を選択し、そのインフルエンスを選択した状態でレベル補正ダイアログを開く.
 
-        複数のオブジェクトを表示していれば、先頭のオブジェクトだけを対象にして警告を出す。
-
         Args:
             *args: Qt のシグナルから渡される引数。使わない
         """
@@ -5144,27 +5192,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             return
 
-        targets = self.get_skinned_table_targets()
-
-        if not targets:
-            cmds.warning("skinCluster を持つメッシュが表示されていません")
-
-            return
-
-        obj = targets[0][0]
-
-        if len(targets) > 1:
-            cmds.warning("レベル補正は先頭のオブジェクト %s だけを対象にします" % obj)
-
-        vertex_indices = get_influenced_vertices(obj, influences)
-
-        if not vertex_indices:
-            cmds.warning("%s にウェイトを持つ頂点がありません" % obj)
-
-            return
-
-        self.select_vertices({obj: vertex_indices})
-        self.open_levels_dialog(influences)
+        if self.select_influenced_vertices(influences):
+            self.open_levels_dialog(influences)
 
     @deco.undo_chunk
     def on_zero_unselected_vertices(self, *args):
