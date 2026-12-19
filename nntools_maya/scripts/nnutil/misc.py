@@ -813,11 +813,26 @@ def isolate_with_imageplanes():
         raise
 
 
+def get_average_world_scale(node):
+    """継承分を含むワールドスケールを 3 軸の平均で取得する。
+
+    Args:
+        node (str): 対象のトランスフォームノード。
+
+    Returns:
+        float: ワールドスケールの 3 軸の平均。
+    """
+    m = cmds.xform(node, q=True, matrix=True, worldSpace=True)
+
+    return sum(om.MVector(m[i:i+3]).length() for i in (0, 4, 8)) / 3
+
+
 def set_radius_auto(joints=[]):
     """ジョイントの表示サイズ (radius) を子ジョイントとのワールド距離から自動設定する。
 
-    子ジョイントがある場合は親子間の距離 × radius_ratio を radius とする。
-    子ジョイントがない末端ジョイントの場合は親ジョイントの radius をそのまま使用する。
+    子ジョイントがある場合は親子間の距離 × radius_ratio を表示サイズとする。
+    子ジョイントがない末端ジョイントの場合は親ジョイントの表示サイズに揃える。
+    radius の表示はワールドスケールの影響を受けるため、表示サイズをワールドスケールで割った値を radius に設定する。
     joints 未指定時は選択中のジョイントを対象とする。
 
     Args:
@@ -840,13 +855,13 @@ def set_radius_auto(joints=[]):
             t2 = cmds.xform(children[0], q=True, t=True, ws=True)
             dist = (om.MPoint(*t1) - om.MPoint(*t2)).length()
             radius = dist * radius_ratio
-            cmds.setAttr(f"{j}.radius", max(radius, min_radius))
+            cmds.setAttr(f"{j}.radius", max(radius, min_radius) / get_average_world_scale(j))
 
         else:
             parent_list = cmds.listRelatives(j, parent=True, type="joint", fullPath=True) or []
             if parent_list:
                 parent_radius = cmds.getAttr(f"{parent_list[0]}.radius")
-                cmds.setAttr(f"{j}.radius", parent_radius)
+                cmds.setAttr(f"{j}.radius", parent_radius * get_average_world_scale(parent_list[0]) / get_average_world_scale(j))
 
 
 def set_radius_constant(joints=[], radius=0.001):
