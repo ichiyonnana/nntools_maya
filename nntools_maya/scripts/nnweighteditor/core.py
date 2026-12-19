@@ -53,8 +53,11 @@ NORMALIZE_NONE = "none"
 # 丸める小数点以下の桁数の既定値
 ROUND_DIGITS = 3
 
-# Prune でこの値未満のウェイトを 0 にする
+# この値未満のウェイトやウェイトの差は誤差とみなす
 PRUNE_THRESHOLD = 0.000001
+
+# Prune で残す最小のウェイトを表す小数点以下の桁数の既定値。6 なら 0.000001 未満を 0 にする
+PRUNE_DIGITS = 6
 
 # 親・子の表の「微細なウェイト値を付与」で設定するウェイト。「微細ウェイトを残す」で残すウェイトの下限
 TINY_WEIGHT = 0.001
@@ -1281,14 +1284,19 @@ def _normalize_row(row, locked_columns):
     return [w if c in locked_columns else w * scale for c, w in enumerate(row)]
 
 
-def prune_weights(obj, vertex_indices, normalize):
-    """指定した頂点で PRUNE_THRESHOLD 未満のウェイトを 0 にする
+def prune_weights(obj, vertex_indices, normalize, digits=PRUNE_DIGITS):
+    """指定した頂点で、小数点以下 digits 桁で表せる最小の値より小さいウェイトを 0 にする
+
+    正規化する場合、ロックされていないウェイトがすべて 0 になって配分先が無くなる頂点は変更しない。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
         vertex_indices (list[int]): 対象の頂点のインデックス
         normalize (bool): True なら 0 にした後で正規化する
+        digits (int, optional): 残す最小のウェイトを表す小数点以下の桁数。3 なら 0.001 未満を 0 にする. Defaults to PRUNE_DIGITS.
     """
+    threshold = 10 ** -digits
+
     def prune(row, locked_columns):
         """1 頂点分のウェイトを Prune する
 
@@ -1299,9 +1307,18 @@ def prune_weights(obj, vertex_indices, normalize):
         Returns:
             list[float]: Prune したウェイト
         """
-        row = [0.0 if w < PRUNE_THRESHOLD and c not in locked_columns else w for c, w in enumerate(row)]
+        pruned = [0.0 if w < threshold and c not in locked_columns else w for c, w in enumerate(row)]
 
-        return _normalize_row(row, locked_columns) if normalize else row
+        if not normalize:
+
+            return pruned
+
+        # 0 にした分の配分先が無い。誤差程度のウェイトなら 0 にしてよい
+        if not any(w for c, w in enumerate(pruned) if c not in locked_columns) and sum(row) - sum(pruned) >= PRUNE_THRESHOLD:
+
+            return row
+
+        return _normalize_row(pruned, locked_columns)
 
     _modify_vertex_weights(obj, vertex_indices, prune)
 
@@ -2878,6 +2895,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     max_display_digits = 15
     default_round_digits = ROUND_DIGITS
     max_round_digits = 15
+    default_prune_digits = PRUNE_DIGITS
+    min_prune_digits = 1
+    max_prune_digits = 15
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
@@ -3283,16 +3303,10 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
-        self.le_round_digits = QLineEdit(str(self.default_round_digits))
-        self.le_round_digits.setValidator(QIntValidator(0, self.max_round_digits, self))
-        self.le_round_digits.setFixedWidth(self.le_round_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
-
         display_digits_row = QHBoxLayout()
         display_digits_row.setSpacing(spacing)
         display_digits_row.addWidget(QLabel("表示桁"))
         display_digits_row.addWidget(self.le_display_digits)
-        display_digits_row.addWidget(QLabel("Round桁"))
-        display_digits_row.addWidget(self.le_round_digits)
         display_digits_row.addStretch()
 
         # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
@@ -3412,13 +3426,26 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addLayout(value_row)
 
+        self.le_prune_digits = QLineEdit(str(self.default_prune_digits))
+        self.le_prune_digits.setValidator(QIntValidator(self.min_prune_digits, self.max_prune_digits, self))
+        self.le_prune_digits.setToolTip("Prune の桁数（小数点以下、%d - %d）\n3 なら 0.001 未満、6 なら 0.000001 未満のウェイトを 0 にします" % (self.min_prune_digits, self.max_prune_digits))
+
+        self.le_round_digits = QLineEdit(str(self.default_round_digits))
+        self.le_round_digits.setValidator(QIntValidator(0, self.max_round_digits, self))
+        self.le_round_digits.setToolTip("Round の桁数（小数点以下、0 - %d）\n3 ならウェイトを 0.001 単位に四捨五入します\n「編集後にRound」でも使います" % self.max_round_digits)
+
         round_row = QHBoxLayout()
         round_row.setSpacing(spacing)
 
-        for label, handler in (("Prune", self.on_prune), ("Round", self.on_round), ("Normalize", self.on_normalize)):
+        for label, handler, digits_edit in (("Prune", self.on_prune, self.le_prune_digits), ("Round", self.on_round, self.le_round_digits), ("Normalize", self.on_normalize, None)):
             button = QPushButton(label)
             button.clicked.connect(handler)
-            round_row.addWidget(button)
+            round_row.addWidget(button, 1)
+
+            if digits_edit:
+                digits_edit.setFixedWidth(digits_edit.fontMetrics().horizontalAdvance("000") + round(12 * scale))
+                round_row.addWidget(digits_edit)
+                round_row.addSpacing(round(12 * scale))
 
         column.addLayout(round_row)
 
@@ -3538,6 +3565,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings.update({key: list(buttons)[0] for key, buttons in self.get_saved_radio_groups().items()})
         settings["display_digits"] = str(self.default_display_digits)
         settings["round_digits"] = str(self.default_round_digits)
+        settings["prune_digits"] = str(self.default_prune_digits)
         settings["normalize_joint"] = ""
         settings["apply_ratio"] = "1.0"
         settings["curve_sliders"] = dict(DEFAULT_CURVE_SLIDER_VALUES)
@@ -3566,6 +3594,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "round_digits" in settings:
                 self.le_round_digits.setText(str(settings["round_digits"]))
+
+            if "prune_digits" in settings:
+                self.le_prune_digits.setText(str(settings["prune_digits"]))
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
@@ -3616,6 +3647,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         settings["display_digits"] = self.le_display_digits.text()
         settings["round_digits"] = self.le_round_digits.text()
+        settings["prune_digits"] = self.le_prune_digits.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
         settings["apply_ratio"] = self.le_apply_ratio.text()
         settings["curve_sliders"] = self.curve_slider_values
@@ -3640,6 +3672,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         self.le_display_digits.textChanged.connect(self.save_settings)
         self.le_round_digits.textChanged.connect(self.save_settings)
+        self.le_prune_digits.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
         self.le_apply_ratio.textChanged.connect(self.save_settings)
 
@@ -4268,7 +4301,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
     @deco.undo_chunk
     def on_prune(self, *args):
-        """選択頂点で PRUNE_THRESHOLD 未満のウェイトを 0 にする. 正規化しない以外なら正規化する.
+        """選択頂点で、Prune の桁数で表せる最小の値より小さいウェイトを 0 にする. 正規化しない以外なら正規化する.
 
         オブジェクトだけを選択している場合は全頂点を対象にする。
 
@@ -4289,7 +4322,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             return
 
         self.disable_normalization_if_needed(obj)
-        prune_weights(obj, vertex_indices, self.get_normalize_mode() != NORMALIZE_NONE)
+        prune_weights(obj, vertex_indices, self.get_normalize_mode() != NORMALIZE_NONE, self.get_prune_digits())
         self.update_table()
 
     @deco.undo_chunk
@@ -4328,7 +4361,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         return int(text) if text else self.default_display_digits
 
     def get_round_digits(self):
-        """Round桁のエディットボックスの値を取得する.
+        """Round の桁数のエディットボックスの値を取得する.
 
         Returns:
             int: 丸めで残す小数点以下の桁数。空欄なら既定値
@@ -4336,6 +4369,17 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         text = self.le_round_digits.text()
 
         return int(text) if text else self.default_round_digits
+
+    def get_prune_digits(self):
+        """Prune の桁数のエディットボックスの値を取得する.
+
+        Returns:
+            int: 残す最小のウェイトを表す小数点以下の桁数。空欄なら既定値
+        """
+        text = self.le_prune_digits.text()
+
+        # 入力途中の 0 はバリデーターを通る
+        return max(int(text), self.min_prune_digits) if text else self.default_prune_digits
 
     def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
