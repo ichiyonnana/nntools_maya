@@ -46,6 +46,51 @@ def normalize(v):
         return (0, 0, 0)
 
 
+def get_vertex_uvs(vtx):
+    """頂点が持つ UV を全ての UV セットから取得する
+
+    Args:
+        vtx (str): 頂点を表すコンポーネント文字列
+
+    Returns:
+        list[tuple[str, str, float, float]]: (UV セット名, UV を表すコンポーネント文字列, U, V) のリスト
+    """
+    dag, component = om.MSelectionList().add(vtx).getComponent(0)
+    fn_mesh = om.MFnMesh(dag)
+    it_vtx = om.MItMeshVertex(dag, component)
+    obj = vtx.split(".", 1)[0]
+    uvs = []
+
+    for uv_set in fn_mesh.getUVSetNames():
+        uv_ids = set(it_vtx.getUVIndices(uv_set)) - {-1}
+
+        for uv_id in sorted(uv_ids):
+            u, v = fn_mesh.getUV(uv_id, uv_set)
+            uvs.append((uv_set, f"{obj}.map[{uv_id}]", u, v))
+
+    return uvs
+
+
+def set_uvs(obj, uvs):
+    """get_vertex_uvs で取得した UV を書き戻す
+
+    Args:
+        obj (str): UV を持つオブジェクト
+        uvs (list[tuple[str, str, float, float]]): (UV セット名, UV を表すコンポーネント文字列, U, V) のリスト
+    """
+    current_uv_set = cmds.polyUVSet(obj, q=True, currentUVSet=True)[0]
+
+    # polyEditUV は uvSetName を指定しても現在の UV セット以外を編集できないので、UV セットを切り替えながら書き込む
+    for uv_set in sorted({uv[0] for uv in uvs}):
+        cmds.polyUVSet(obj, currentUVSet=True, uvSet=uv_set)
+
+        for name, uv_comp, u, v in uvs:
+            if name == uv_set:
+                cmds.polyEditUV(uv_comp, uValue=u, vValue=v, relative=False)
+
+    cmds.polyUVSet(obj, currentUVSet=True, uvSet=current_uv_set)
+
+
 def set_highlight_appearance(curve, color=(1.0, 0.0, 0.0)):
     """強調表示用カーブの見た目を設定する (赤・太線)"""
     curve_shape = cmds.listRelatives(curve, shapes=True, fullPath=True)[0]
@@ -84,12 +129,15 @@ class NN_AlignedgeRingWindow(object):
     vtxListB = []        # 最後に更新された sortedSelEdges 集合の片側の頂点オブジェクト列
     pntListA = []        # 最後に更新された sortedSelEdges 集合の片側の頂点座標列
     pntListB = []        # 最後に更新された sortedSelEdges 集合の片側の頂点座標列
+    uvCache = None       # 両側の頂点から get_vertex_uvs の結果を引く辞書。UV をまだ動かしていなければ None
     preserveAngle = True  # もとのエッジの角度を維持するならTrue
 
     def __init__(self):
         self.window = window_name
         self.title = window_name
         self.size = (10, 10)
+
+        self.transform_options = ui.TransformOptions("NN_RingWidth")
 
         self.absolute_mode_components = []
         self.relative_mode_components = []
@@ -213,6 +261,12 @@ class NN_AlignedgeRingWindow(object):
                     ui.button(label='In', c=self.onParallelToIn, bgc=color_in)
                     ui.button(label='Out', c=self.onParallelToOut, bgc=color_out)
                                    
+                with ui.row_layout():
+                    ui.header(label='Constraint')
+                    self.transform_options.constraint_check_box("surface", label="Surface", width=ui.width(2.5), height=ui.height(1))
+                    self.transform_options.constraint_check_box("edge", label="Edge", width=ui.width(2), height=ui.height(1))
+                    self.transform_options.preserve_uv_check_box(width=ui.width(3.5), height=ui.height(1))
+
                 ui.separator(width=window_width)
                  
                 with ui.row_layout():
@@ -783,17 +837,46 @@ class NN_AlignedgeRingWindow(object):
                 if points:
                     newPoints[i] = points[0] + (points[-1] - points[0]) * 0.5
 
-        for vtx, p in zip(moveVtx, newPoints):
-            cmds.xform(vtx, worldSpace=True, translation=(p.x, p.y, p.z))
+        self._move_vertices(moveVtx, [(p.x, p.y, p.z) for p in newPoints])
+
+    def _move_vertices(self, vts, points):
+        """頂点をキャッシュの状態に戻してから、UI の拘束と Preserve UVs の設定に従って移動する
+
+        拘束と UV の保持は移動前の状態で結果が変わるため、繰り返し実行しても同じ結果になるよう毎回戻す。
+
+        Args:
+            vts (list[str]): 移動する頂点
+            points (list[tuple[float, float, float]]): vts と同じ並びの、移動先のワールド座標
+        """
+        constraint = self.transform_options.constraint
+        preserve_uv = self.transform_options.preserve_uv
+
+        # UV を動かすのは Preserve UVs が有効なときだけなので、最初に動かす直前に保持する
+        if preserve_uv and self.uvCache is None:
+            self.uvCache = {vtx: get_vertex_uvs(vtx) for vtx in self.vtxListA + self.vtxListB}
+
+        self._restore_vertices(vts)
+
+        for vtx, point in zip(vts, points):
+            nu.set_vtx_coord(vtx, point, constraint=constraint, preserve_uv=preserve_uv)
+
+    def _restore_vertices(self, vts):
+        """頂点の座標と、保持していれば UV をキャッシュの値で上書きする
+
+        Args:
+            vts (list[str]): 上書きする頂点
+        """
+        cachedPoints = dict(zip(self.vtxListA + self.vtxListB, self.pntListA + self.pntListB))
+
+        for vtx in vts:
+            nu.set_vtx_coord(vtx, cachedPoints[vtx])
+
+        if self.uvCache is not None and vts:
+            set_uvs(vts[0].split(".", 1)[0], [uv for vtx in vts for uv in self.uvCache[vtx]])
 
     # 全ての頂点をキャッシュの位置へ戻す
     def onReset(self, *args):
-        edgeCount = len(self.sortedSelEdges)
-        for i in range(0, edgeCount):
-            cmds.xform(self.vtxListA[i], ws=True, t=(
-                self.pntListA[i][0], self.pntListA[i][1], self.pntListA[i][2]))
-            cmds.xform(self.vtxListB[i], ws=True, t=(
-                self.pntListB[i][0], self.pntListB[i][1], self.pntListB[i][2]))
+        self._restore_vertices(self.vtxListA + self.vtxListB)
 
     def onClearCache(self, *args):
         self.selEdges = []
@@ -802,6 +885,7 @@ class NN_AlignedgeRingWindow(object):
         self.vtxListB = []
         self.pntListA = []
         self.pntListB = []
+        self.uvCache = None
         self.last_executed_func = None
         self.last_relative_mode = None
 
@@ -816,6 +900,7 @@ class NN_AlignedgeRingWindow(object):
         self.vtxListB = vtxListB
         self.pntListA = pntListA
         self.pntListB = pntListB
+        self.uvCache = None
 
     def _get_sorted_edges(self, selEdges):
         """選択エッジを Align と同じ順序 (width1 側の端から width2 側の端へ) に並べたリストを返す"""
@@ -1135,35 +1220,32 @@ class NN_AlignedgeRingWindow(object):
             pass
 
         # 頂点の変更
-        if alignMode == self.AM_IN:
+        if alignMode in (self.AM_IN, self.AM_OUT):
+            newPoints = []
             for i in range(0, edgeCount):
                 x = pivots[i][0] + vecDir[i][0] * length[i]
                 y = pivots[i][1] + vecDir[i][1] * length[i]
                 z = pivots[i][2] + vecDir[i][2] * length[i]
-                cmds.xform(baseVtx[i], ws=True, t=(
-                    basePoints[i][0], basePoints[i][1], basePoints[i][2]))
-                cmds.xform(moveVtx[i], ws=True, t=(x, y, z))
+                newPoints.append((x, y, z))
 
-        elif alignMode == self.AM_OUT:
-            for i in range(0, edgeCount):
-                x = pivots[i][0] + vecDir[i][0] * length[i]
-                y = pivots[i][1] + vecDir[i][1] * length[i]
-                z = pivots[i][2] + vecDir[i][2] * length[i]
-                cmds.xform(baseVtx[i], ws=True, t=(
-                    basePoints[i][0], basePoints[i][1], basePoints[i][2]))
-                cmds.xform(moveVtx[i], ws=True, t=(x, y, z))
+            self._restore_vertices(baseVtx)
+            self._move_vertices(moveVtx, newPoints)
 
         elif alignMode == self.AM_CENTER:
+            newMovePoints = []
+            newBasePoints = []
             for i in range(0, edgeCount):
                 x = pivots[i][0] + vecDir[i][0] * length[i] / 2
                 y = pivots[i][1] + vecDir[i][1] * length[i] / 2
                 z = pivots[i][2] + vecDir[i][2] * length[i] / 2
-                cmds.xform(moveVtx[i], ws=True, t=(x, y, z))
+                newMovePoints.append((x, y, z))
 
                 x = pivots[i][0] - vecDir[i][0] * length[i] / 2
                 y = pivots[i][1] - vecDir[i][1] * length[i] / 2
                 z = pivots[i][2] - vecDir[i][2] * length[i] / 2
-                cmds.xform(baseVtx[i], ws=True, t=(x, y, z))
+                newBasePoints.append((x, y, z))
+
+            self._move_vertices(moveVtx + baseVtx, newMovePoints + newBasePoints)
 
         else:
             print(self.MSG_UNK_ALIGNMODE)

@@ -48,7 +48,7 @@ def disable_all_maintain_max_inf():
         cmds.setAttr(sc + ".maintainMaxInfluences", 0)
 
 
-def set_coord(axis, v, space="object", relative=False):
+def set_coord(axis, v, space="object", relative=False, constraint="none", preserve_uv=False):
     """ [cmds] 選択頂点の指定した軸の座標値を設定する
 
     Args:
@@ -56,7 +56,16 @@ def set_coord(axis, v, space="object", relative=False):
         v (str): 頂点を表すコンポーネント文字列
         space (str): 座標系｡ "object" or "world"｡ デフォルトは world
         relative (bool): True なら相対的な移動になる｡デフォルトは False
+        constraint (str): 移動の拘束｡ "none", "surface", "edge" のいずれか｡デフォルトは "none"
+        preserve_uv (bool): True で UV を保持して移動する｡デフォルトは False
     """
+    def set_translation(vtx, t, **kwargs):
+        if constraint == "none" and not preserve_uv:
+            cmds.xform(vtx, t=t, **kwargs)
+
+        else:
+            cmds.move(t[0], t[1], t[2], vtx, xformConstraint=constraint, preserveUV=preserve_uv, **kwargs)
+
     selection = cmds.ls(selection=True, flatten=True)
 
     for vtx in selection:
@@ -70,7 +79,7 @@ def set_coord(axis, v, space="object", relative=False):
                 if axis == "z":
                     t = (0, 0, v)
 
-                cmds.xform(vtx, relative=True, os=True, t=t)
+                set_translation(vtx, t, relative=True, os=True)
             else:
                 # 現在の座標
                 x, y, z = cmds.xform(vtx, q=True, a=True, os=True, t=True)
@@ -84,7 +93,7 @@ def set_coord(axis, v, space="object", relative=False):
                     t = (x, y, v)
 
                 # 新しい座標の設定
-                cmds.xform(vtx, absolute=True, os=True, t=t)
+                set_translation(vtx, t, absolute=True, os=True)
 
         else:
             if relative:
@@ -96,7 +105,7 @@ def set_coord(axis, v, space="object", relative=False):
                 if axis == "z":
                     t = (0, 0, v)
 
-                cmds.xform(vtx, relative=True, ws=True, t=t)
+                set_translation(vtx, t, relative=True, ws=True)
             else:
                 # 現在の座標
                 x, y, z = cmds.xform(vtx, q=True, a=True, ws=True, t=True)
@@ -110,7 +119,7 @@ def set_coord(axis, v, space="object", relative=False):
                     t = (x, y, v)
 
                 # 新しい座標の設定
-                cmds.xform(vtx, absolute=True, ws=True, t=t)
+                set_translation(vtx, t, absolute=True, ws=True)
 
 
 def set_x_zero():
@@ -932,7 +941,7 @@ def rename_incremental_saves():
             print("rename {}".format(new_name))
 
 
-def align_horizontally(each_polyline=True, axis="y"):
+def align_horizontally(each_polyline=True, axis="y", constraint="edge", preserve_uv=False):
     """選択中のエッジを特定の軸方向に潰す｡
 
     選択コンポーネントすべてをひとまとまりで潰す場合は each_polyline に False を渡す｡連続エッジごとにそれぞれ処理する場合は True を渡す｡
@@ -940,6 +949,8 @@ def align_horizontally(each_polyline=True, axis="y"):
     Args:
         each_polyline (bool, optional): 連続するエッジごとに処理を行う場合は True. Defaults to True.
         axis (str, optional): 潰す軸を指定する｡ "x", "y", "z" のいずれか. Defaults to "y".
+        constraint (str, optional): 潰すときの拘束｡ "surface" か "edge"｡ 最後に拘束なしでも潰すので､結果は平らになる. Defaults to "edge".
+        preserve_uv (bool, optional): True で UV を保持して移動する. Defaults to False.
     """
 
     def flatten_edges(targets, axis):
@@ -961,9 +972,9 @@ def align_horizontally(each_polyline=True, axis="y"):
         pivot = (p.x, p.y, p.z)
 
         for i in range(10):
-            cmds.scale(*scale_vector, targets, r=True, xc="edge", p=pivot)
+            cmds.scale(*scale_vector, targets, r=True, xc=constraint, p=pivot, preserveUV=preserve_uv)
 
-        cmds.scale(*scale_vector, targets, r=True, p=pivot)
+        cmds.scale(*scale_vector, targets, r=True, p=pivot, preserveUV=preserve_uv)
 
     selection = cmds.ls(selection=True, flatten=True)
 

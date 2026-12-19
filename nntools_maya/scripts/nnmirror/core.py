@@ -1746,6 +1746,7 @@ class NN_ToolWindow(object):
         self.window = window_name
         self.title = window_name
         self.size = (10, 10)
+        self.transform_options = ui.TransformOptions("NN_Mirror")
 
     def create(self):
         if cmds.window(self.window, exists=True):
@@ -1800,6 +1801,12 @@ class NN_ToolWindow(object):
                 ui.button(label='Flatten X', c=self.onFlattenX, bgc=ui.color_x, width=ui.width2)
                 ui.button(label='Flatten Y', c=self.onFlattenY, bgc=ui.color_y, width=ui.width2)
                 ui.button(label='Flatten Z', c=self.onFlattenZ, bgc=ui.color_z, width=ui.width2)
+
+            with ui.row_layout():
+                ui.header(label='Constraint')
+                self.transform_options.constraint_check_box("surface", label="Surface", width=ui.width(2.5), height=ui.height(1))
+                self.transform_options.constraint_check_box("edge", label="Edge", width=ui.width(2), height=ui.height(1))
+                self.transform_options.preserve_uv_check_box(width=ui.width(3.5), height=ui.height(1))
 
             ui.separator(width=separator_width)
 
@@ -1997,7 +2004,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('x', v, space="object", relative=relative)
+        nm.set_coord('x', v, space="object", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetYOS(self, *args):
         v = ui.get_value(self.coord_value)
@@ -2005,7 +2012,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('y', v, space="object", relative=relative)
+        nm.set_coord('y', v, space="object", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetZOS(self, *args):
         v = ui.get_value(self.coord_value)
@@ -2013,7 +2020,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('z', v, space="object", relative=relative)
+        nm.set_coord('z', v, space="object", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetXWS(self, *args):
         v = ui.get_value(self.coord_value)
@@ -2021,7 +2028,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('x', v, space="world", relative=relative)
+        nm.set_coord('x', v, space="world", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetYWS(self, *args):
         v = ui.get_value(self.coord_value)
@@ -2029,7 +2036,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('y', v, space="world", relative=relative)
+        nm.set_coord('y', v, space="world", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetZWS(self, *args):
         v = ui.get_value(self.coord_value)
@@ -2037,7 +2044,7 @@ class NN_ToolWindow(object):
             v *= -1
 
         relative = ui.get_value(self.cb_set_position_relative)
-        nm.set_coord('z', v, space="world", relative=relative)
+        nm.set_coord('z', v, space="world", relative=relative, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
 
     def onSetZeroCenter(objects, axis):
         """
@@ -2093,14 +2100,26 @@ class NN_ToolWindow(object):
             cmds.xform(vtx, os=True, t=new_point)
         cmds.polyNormal(normalMode=0, userNormalMode=0, ch=1)
 
+    def _flatten(self, axis):
+        """選択中のエッジを軸方向に潰す。拘束が選ばれていなければ Edge で潰す
+
+        Args:
+            axis (str): 潰す軸。"x", "y", "z" のいずれか
+        """
+        constraint = self.transform_options.constraint
+        if constraint == "none":
+            constraint = "edge"
+
+        nm.align_horizontally(each_polyline=True, axis=axis, constraint=constraint, preserve_uv=self.transform_options.preserve_uv)
+
     def onFlattenX(self, *args):
-        nm.align_horizontally(each_polyline=True, axis="x")
+        self._flatten("x")
 
     def onFlattenY(self, *args):
-        nm.align_horizontally(each_polyline=True, axis="y")
+        self._flatten("y")
 
     def onFlattenZ(self, *args):
-        nm.align_horizontally(each_polyline=True, axis="z")
+        self._flatten("z")
 
     def onMirrorWeightXPosi(self, *args):
         method = "label" if ui.get_value(self.cb_label_mirror) else "closestJoint"

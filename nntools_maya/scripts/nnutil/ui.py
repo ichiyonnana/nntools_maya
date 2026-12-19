@@ -297,6 +297,79 @@ def check_box(label="", v=False, cc=any_handler, *args, **kwargs):
     return cmds.checkBox(label=label, v=v, cc=cc, *args, **kwargs)
 
 
+class TransformOptions(object):
+    """頂点の移動に使う Transform Constraint と Preserve UVs の設定。変更した時点で optionVar に保存する."""
+
+    def __init__(self, prefix, constraint="none", preserve_uv=False):
+        """
+        Args:
+            prefix (str): optionVar の名前のプリフィックス
+            constraint (str, optional): 保存されていないときの拘束。"none", "surface", "edge" のいずれか. Defaults to "none".
+            preserve_uv (bool, optional): 保存されていないときの Preserve UVs. Defaults to False.
+        """
+        self._constraint_name = prefix + "_constraint"
+        self._preserve_uv_name = prefix + "_preserveUV"
+        self._default_constraint = constraint
+        self._default_preserve_uv = preserve_uv
+        self._constraint_check_boxes = {}
+
+    @property
+    def constraint(self):
+        """str: cmds.move の xformConstraint に渡す値。"none", "surface", "edge" のいずれか"""
+        if not cmds.optionVar(exists=self._constraint_name):
+            return self._default_constraint
+
+        return cmds.optionVar(q=self._constraint_name)
+
+    @property
+    def preserve_uv(self):
+        """bool: cmds.move の preserveUV に渡す値"""
+        if not cmds.optionVar(exists=self._preserve_uv_name):
+            return self._default_preserve_uv
+
+        return bool(cmds.optionVar(q=self._preserve_uv_name))
+
+    def constraint_check_box(self, constraint, label, *args, **kwargs):
+        """拘束のチェックボックスを作る。オンにすると、このインスタンスで作った他の拘束はオフになる.
+
+        Args:
+            constraint (str): オンにしたときの拘束。"surface" か "edge"
+            label (str): チェックボックスのラベル
+
+        Returns:
+            str: チェックボックスの名前
+        """
+        component = check_box(label=label, v=self.constraint == constraint, cc=lambda value: self._on_change_constraint(constraint, value), *args, **kwargs)
+        self._constraint_check_boxes[constraint] = component
+
+        return component
+
+    def preserve_uv_check_box(self, label="Preserve UVs", *args, **kwargs):
+        """Preserve UVs のチェックボックスを作る.
+
+        Args:
+            label (str, optional): チェックボックスのラベル. Defaults to "Preserve UVs".
+
+        Returns:
+            str: チェックボックスの名前
+        """
+        return check_box(label=label, v=self.preserve_uv, cc=lambda value: cmds.optionVar(intValue=(self._preserve_uv_name, int(value))), *args, **kwargs)
+
+    def _on_change_constraint(self, constraint, value):
+        """拘束のチェックボックスのハンドラ.
+
+        Args:
+            constraint (str): 操作されたチェックボックスの拘束
+            value (bool): 操作後のチェック状態
+        """
+        if value:
+            for other, component in self._constraint_check_boxes.items():
+                if other != constraint:
+                    set_value(component, False)
+
+        cmds.optionVar(stringValue=(self._constraint_name, constraint if value else "none"))
+
+
 def radio_collection(*args, **kwargs):
     return cmds.radioCollection(*args, **kwargs)
 
