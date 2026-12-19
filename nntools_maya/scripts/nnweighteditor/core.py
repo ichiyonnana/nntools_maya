@@ -56,7 +56,7 @@ ROUND_DIGITS = 3
 # Prune でこの値未満のウェイトを 0 にする
 PRUNE_THRESHOLD = 0.000001
 
-# 親・子の表の「微細なウェイト値を付与」で設定するウェイト
+# 親・子の表の「微細なウェイト値を付与」で設定するウェイト。「微細ウェイトを残す」で残すウェイトの下限
 TINY_WEIGHT = 0.001
 
 # スプレッドシートのセルで、選択していても背景色を見せる行に True を入れるデータのロール
@@ -902,6 +902,49 @@ def _round_weights(row, normalize, locked_columns, digits):
     return row
 
 
+def _keep_tiny_weights(row, kept_columns, payer_groups):
+    """1 頂点分のウェイトのうち、残す列で TINY_WEIGHT を下回っているものを TINY_WEIGHT まで引き上げる. row を直接書き換える
+
+    引き上げた分は payer_groups の列から引き、合計を変えない。引く列も、残す列なら TINY_WEIGHT、それ以外は 0 までしか減らさない。
+    引ける分が足りなければ、合計を変えないことを優先して引ける分だけ引き上げる。
+
+    Args:
+        row (list[float]): 1 頂点分のウェイト
+        kept_columns (set[int]): TINY_WEIGHT を下回らせない列
+        payer_groups (list[list[int]]): 引き上げた分を引く列のグループ。先頭のグループから順に、グループ内では引ける量の比率で引く。
+            None なら引かずに引き上げるだけにする
+    """
+    shortages = {c: TINY_WEIGHT - row[c] for c in kept_columns if row[c] < TINY_WEIGHT}
+
+    if not shortages:
+
+        return
+
+    total = sum(shortages.values())
+    remaining = 0.0 if payer_groups is None else total
+
+    for columns in payer_groups or []:
+        capacities = {c: row[c] - (TINY_WEIGHT if c in kept_columns else 0.0) for c in columns}
+        capacities = {c: capacity for c, capacity in capacities.items() if capacity > 0.0}
+
+        if not capacities:
+            continue
+
+        capacity_sum = sum(capacities.values())
+        taken = min(remaining, capacity_sum)
+
+        for c, capacity in capacities.items():
+            row[c] -= capacity * taken / capacity_sum
+
+        remaining -= taken
+
+        if remaining <= 0.0:
+            break
+
+    for c, shortage in shortages.items():
+        row[c] = TINY_WEIGHT if remaining <= 0.0 else row[c] + shortage * (1.0 - remaining / total)
+
+
 def _find_joints(name):
     """入力された名前に一致するジョイントを探す
 
@@ -993,7 +1036,7 @@ def _get_normalize_partners(influence_paths, bound_paths, normalize_mode, normal
     return partners_by_influence
 
 
-def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True, round_digits=ROUND_DIGITS):
+def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, round_weights, normalize_joint=None, blend_ratios=None, base_weights=None, undoable=True, round_digits=ROUND_DIGITS, keep_tiny_weights=False):
     """指定した頂点で指定したインフルエンスのウェイトを編集する
 
     インフルエンスが複数なら同じ操作をそれぞれに行ってから正規化する。
@@ -1008,6 +1051,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
     親のみで親がロックされているインフルエンス、指定で normalize_joint がロックされているインフルエンスは編集しない。
     blend_ratios を指定すると、正規化・丸めまで済ませた編集後のウェイトと編集前のウェイトを頂点ごとにその比率で混ぜる。
     base_weights を指定すると、現在のウェイトの代わりにそのウェイトを編集前のウェイトとして編集する。
+    keep_tiny_weights が True なら、編集前に 0 でなかったウェイトは編集対象も含めて TINY_WEIGHT を下回らせない。
+    編集前のウェイトが PRUNE_THRESHOLD 未満なら 0 とみなす。ロックされたウェイトが大きく合計 1.0 と両立できない頂点では、合計を優先する。
 
     Args:
         obj (str): skinCluster を持つメッシュのトランスフォーム
@@ -1022,6 +1067,7 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         base_weights (tuple[list[str], om.MDoubleArray], optional): 編集前のウェイトとして使う _backup_weights の返り値。省略時は現在のウェイト. Defaults to None.
         undoable (bool, optional): False なら Undo できない書き込みにする. Defaults to True.
         round_digits (int, optional): Round と編集後の丸めで残す小数点以下の桁数. Defaults to ROUND_DIGITS.
+        keep_tiny_weights (bool, optional): True なら 0 でなかったウェイトを TINY_WEIGHT 未満にしない. Defaults to False.
 
     Returns:
         tuple[bool, bool, tuple[str, list[str], list[int], list[float]]]: (やり取りする相手のウェイトが足りずに増やせなかった頂点があれば True,
@@ -1067,6 +1113,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
 
     locked_columns = {i for i, dp in enumerate(influence_dps) if is_influence_locked(dp.fullPathName())}
     other_columns = [c for c in range(influence_count) if c not in target_columns and c not in locked_columns]
+    exchange_columns = sorted({p for columns in partner_columns.values() for p in columns})
+    kept_columns = set()
     limited = False
     undistributed = False
 
@@ -1074,6 +1122,13 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         start = v * influence_count
         row = weights[start:start + influence_count]
         new_values = {c: _edit_target_value(row[c], mode, value, round_digits) for c in target_columns}
+
+        if keep_tiny_weights:
+            kept_columns = {c for c, w in enumerate(row) if w >= PRUNE_THRESHOLD and c not in locked_columns}
+
+            # 全部では編集対象の比率を保つため、配分を終えてから引き上げる
+            if normalize_mode != NORMALIZE_ALL:
+                new_values = {c: max(new_value, TINY_WEIGHT) if c in kept_columns else new_value for c, new_value in new_values.items()}
 
         if normalize_mode == NORMALIZE_ALL:
             target_sum = sum(new_values.values())
@@ -1114,11 +1169,15 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                 columns = partner_columns[c]
                 partner_sum = sum(row[p] for p in columns)
                 delta = new_values[c] - row[c]
+                available = partner_sum
 
-                if delta > partner_sum:
+                if keep_tiny_weights:
+                    available = sum(max(0.0, row[p] - TINY_WEIGHT) if p in kept_columns else row[p] for p in columns)
+
+                if delta > available:
                     # 浮動小数点の誤差による不足は、足りなかったとはみなさない
-                    limited = limited or delta - partner_sum >= PRUNE_THRESHOLD
-                    delta = partner_sum
+                    limited = limited or delta - available >= PRUNE_THRESHOLD
+                    delta = available
 
                 if len(columns) > 1 and delta < 0.0 and partner_sum == 0.0:
                     undistributed = True
@@ -1135,6 +1194,8 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
                     for p in columns:
                         row[p] *= scale
 
+                    _keep_tiny_weights(row, kept_columns.intersection(columns), [columns])
+
             # 編集しなかった頂点は丸めもしない
             if skipped_count == len(target_columns):
                 continue
@@ -1149,6 +1210,17 @@ def edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, r
         if blend_ratios is not None:
             ratio = blend_ratios[v]
             row = [original + (edited - original) * ratio for original, edited in zip(weights[start:start + influence_count], row)]
+
+        if keep_tiny_weights:
+            if normalize_mode == NORMALIZE_NONE:
+                payer_groups = None
+            elif round_weights:
+                # 丸めた桁に収まらない列を増やさないよう、大きい列から 1 つずつ引く
+                payer_groups = [[c] for columns in (other_columns, target_columns) for c in sorted(columns, key=lambda c: -row[c])]
+            else:
+                payer_groups = [exchange_columns if uses_partners else other_columns, target_columns]
+
+            _keep_tiny_weights(row, kept_columns, payer_groups)
 
         weights[start:start + influence_count] = row
 
@@ -3340,11 +3412,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addLayout(value_row)
 
-        self.cb_round_after_edit = QCheckBox("編集後にRound")
-
         round_row = QHBoxLayout()
         round_row.setSpacing(spacing)
-        round_row.addWidget(self.cb_round_after_edit)
 
         for label, handler in (("Prune", self.on_prune), ("Round", self.on_round), ("Normalize", self.on_normalize)):
             button = QPushButton(label)
@@ -3352,6 +3421,16 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             round_row.addWidget(button)
 
         column.addLayout(round_row)
+
+        self.cb_round_after_edit = QCheckBox("編集後にRound")
+        self.cb_keep_tiny_weights = QCheckBox("微細ウェイトを残す")
+
+        after_edit_row = QHBoxLayout()
+        after_edit_row.setSpacing(spacing)
+        after_edit_row.addWidget(self.cb_round_after_edit)
+        after_edit_row.addWidget(self.cb_keep_tiny_weights)
+        after_edit_row.addStretch()
+        column.addLayout(after_edit_row)
 
         column.addWidget(self.create_separator())
         column.addWidget(QLabel("正規化対象"))
@@ -3431,6 +3510,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             "deform_influence": self.cb_deform_influence,
             "deform_influence_parent": self.cb_deform_influence_parent,
             "round_after_edit": self.cb_round_after_edit,
+            "keep_tiny_weights": self.cb_keep_tiny_weights,
             "influences_only": self.cb_influences_only,
             "realtime_update": self.cb_realtime_update,
             }
@@ -3994,6 +4074,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         オブジェクトだけを選択している場合は全頂点を編集する。
         ソフト選択が有効なら、ソフト選択の頂点も編集し、編集結果をソフト選択の影響度で編集前のウェイトと混ぜる。
         表でウェイトが空欄のインフルエンス（表示しているオブジェクトにバインドされていないもの）は編集しない。
+        「微細ウェイトを残す」は Round 以外の編集モードで UI に従う。
 
         Args:
             mode (str): 編集モード。EDIT_SET / EDIT_ADD / EDIT_ADD_PERCENT / EDIT_ROUND
@@ -4035,11 +4116,24 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         if soft_weights and selected_vertices:
             vertex_indices, blend_ratios = _merge_soft_selection(vertex_indices, soft_weights)
 
-        limited, undistributed, edited_weights = edit_weights(obj, vertex_indices, influences, mode, value, normalize_mode, self.cb_round_after_edit.isChecked(), normalize_joint, blend_ratios, round_digits=self.get_round_digits())
-        self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint)
+        keep_tiny_weights = self.cb_keep_tiny_weights.isChecked() and mode != EDIT_ROUND
+        limited, undistributed, edited_weights = edit_weights(
+            obj,
+            vertex_indices,
+            influences,
+            mode,
+            value,
+            normalize_mode,
+            self.cb_round_after_edit.isChecked(),
+            normalize_joint,
+            blend_ratios,
+            round_digits=self.get_round_digits(),
+            keep_tiny_weights=keep_tiny_weights
+            )
+        self.warn_edit_result(limited, undistributed, normalize_mode, normalize_joint, keep_tiny_weights)
         self.update_table(selection=selection, edited_weights=edited_weights)
 
-    def warn_edit_result(self, limited, undistributed, normalize_mode, normalize_joint):
+    def warn_edit_result(self, limited, undistributed, normalize_mode, normalize_joint, keep_tiny_weights=False):
         """edit_weights で編集しきれなかった頂点があれば警告を出す.
 
         Args:
@@ -4047,10 +4141,12 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
             undistributed (bool): 複数の子のウェイトがすべて 0 で減らせなかった頂点があれば True
             normalize_mode (str): 編集したときの正規化対象
             normalize_joint (str): 編集したときの正規化対象の指定のジョイント名
+            keep_tiny_weights (bool, optional): 微細ウェイトを残して編集したなら True. Defaults to False.
         """
         if limited:
             partner_label = {NORMALIZE_PARENT: "親", NORMALIZE_CHILD: "子", NORMALIZE_SPECIFIED: normalize_joint}[normalize_mode]
-            cmds.warning("%sのウェイトが0のためこれ以上増やせません。" % partner_label)
+            limit_label = "%s以下" % TINY_WEIGHT if keep_tiny_weights else "0"
+            cmds.warning("%sのウェイトが%sのためこれ以上増やせません。" % (partner_label, limit_label))
 
         if undistributed:
             cmds.warning("子のウェイトがすべて0の頂点は、配分先が決まらないため減らせません。")
