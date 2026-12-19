@@ -11,6 +11,7 @@ import maya.api.OpenMayaAnim as oma
 # コマンド名
 kPluginCmdName = "snapshotState"
 kSetWeightsCmdName = "undoableSetWeights"
+kSetFaceVertexNormalsCmdName = "undoableSetFaceVertexNormals"
 
 
 def maya_useNewAPI():
@@ -197,6 +198,45 @@ class UndoableSetWeights(om.MPxCommand):
         return True
 
 
+class UndoableSetFaceVertexNormals(om.MPxCommand):
+    """指定した頂点フェースの法線を設定し、Redo で設定し直すコマンドクラス
+
+    Undo では何もしない。呼び出し元が先に cmds で polyNormalPerVertex ノードを作り、その Undo でノードごと消えることを前提にする。
+    法線はコマンドの引数では渡さず、plugin_util.snapshotState.set_face_vertex_normals がモジュールに置いたものを使う。
+    """
+    def __init__(self):
+        om.MPxCommand.__init__(self)
+
+        self.dp_obj = None
+        self.normals = None
+        self.face_ids = None
+        self.vertex_ids = None
+
+    def doIt(self, args):
+        """実行時の処理"""
+        from plugin_util import snapshotState
+
+        self.dp_obj, self.normals, self.face_ids, self.vertex_ids = snapshotState.pending_set_face_vertex_normals
+        self.redoIt()
+
+    def redoIt(self):
+        """Redo時の処理"""
+        fn_mesh = om.MFnMesh(self.dp_obj)
+        fn_mesh.setFaceVertexNormals(self.normals, self.face_ids, self.vertex_ids)
+        fn_mesh.updateSurface()
+
+        # Redo では後続のコマンドまで評価されずに進むので、ここで評価しないとヒストリの削除で法線が失われる
+        fn_mesh.findPlug("outMesh", False).asMObject()
+
+    def undoIt(self):
+        """Undo時の処理"""
+        pass
+
+    def isUndoable(self):
+        """Undo可能ならTrueを返す"""
+        return True
+
+
 def cmdCreator():
     """コマンドのクラスを返す"""
     return SnapshotState()
@@ -205,6 +245,11 @@ def cmdCreator():
 def setWeightsCmdCreator():
     """undoableSetWeights のコマンドのクラスを返す"""
     return UndoableSetWeights()
+
+
+def setFaceVertexNormalsCmdCreator():
+    """undoableSetFaceVertexNormals のコマンドのクラスを返す"""
+    return UndoableSetFaceVertexNormals()
 
 
 def syntaxCreator():
@@ -246,6 +291,12 @@ def initializePlugin(mobject):
     except Exception:
         sys.stderr.write('Failed to register command: ' + kSetWeightsCmdName)
 
+    try:
+        mplugin.registerCommand(kSetFaceVertexNormalsCmdName, setFaceVertexNormalsCmdCreator)
+
+    except Exception:
+        sys.stderr.write('Failed to register command: ' + kSetFaceVertexNormalsCmdName)
+
 
 def uninitializePlugin(mobject):
     """プラグインを無効にした際の処理"""
@@ -264,3 +315,9 @@ def uninitializePlugin(mobject):
 
     except Exception:
         sys.stderr.write('Failed to unregister command: ' + kSetWeightsCmdName)
+
+    try:
+        mplugin.deregisterCommand(kSetFaceVertexNormalsCmdName)
+
+    except Exception:
+        sys.stderr.write('Failed to unregister command: ' + kSetFaceVertexNormalsCmdName)
