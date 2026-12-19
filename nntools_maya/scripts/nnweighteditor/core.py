@@ -3303,12 +3303,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.setFixedWidth(self.le_display_digits.fontMetrics().horizontalAdvance("000") + round(12 * scale))
         self.le_display_digits.textChanged.connect(self.update_table)
 
-        display_digits_row = QHBoxLayout()
-        display_digits_row.setSpacing(spacing)
-        display_digits_row.addWidget(QLabel("表示桁"))
-        display_digits_row.addWidget(self.le_display_digits)
-        display_digits_row.addStretch()
-
         # 列の位置を揃えるため 3 行を 1 つのグリッドに並べる
         display_grid = QGridLayout()
         display_grid.setSpacing(spacing)
@@ -3504,8 +3498,6 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         column.addWidget(self.create_separator())
 
-        column.addLayout(display_digits_row)
-
         self.cb_influences_only = QCheckBox("インフルエンスのみ取得")
         self.cb_influences_only.toggled.connect(self.update_table)
 
@@ -3517,6 +3509,8 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         option_row.addWidget(self.cb_influences_only)
         option_row.addWidget(self.cb_realtime_update)
         option_row.addStretch()
+        option_row.addWidget(QLabel("表示桁"))
+        option_row.addWidget(self.le_display_digits)
         column.addLayout(option_row)
 
         for radio_button in self.findChildren(QRadioButton):
