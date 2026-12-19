@@ -971,13 +971,7 @@ class NN_ToolWindow(object):
 
             with ui.row_layout():
                 ui.header(label="Etc")
-                cmds.button(l='Checker', c=self.on_skin_checker)
-                cmds.button(l='SIWE', c=self.on_siwe)
-
-            with ui.row_layout():
-                ui.header()
                 cmds.button(l='Delete Dup Orig', c=self.on_delete_unconnected_orig_mesh)
-                cmds.button(l='Check Fractions', c=self.on_check_fractions)
 
     @deco.undo_chunk
     def on_set_end_point(self, *args):
@@ -1141,18 +1135,6 @@ class NN_ToolWindow(object):
         if error_objects:
             print(error_objects)
             cmds.delete(error_objects)
-
-    def on_skin_checker(self, *args):
-        import nnskin.check_skin_tool
-        nnskin.check_skin_tool.main()
-
-    def on_siwe(self, *args):
-        import siweighteditor.siweighteditor
-        siweighteditor.siweighteditor.Option()
-
-    def on_check_fractions(self, *args):
-        import nnskin.check_weights_fractions
-        nnskin.check_weights_fractions.main()
 
     def on_smooth(self, *args):
         """ウェイトのスムージング"""
