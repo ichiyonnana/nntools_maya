@@ -59,6 +59,9 @@ PRUNE_THRESHOLD = 0.000001
 # Prune で残す最小のウェイトを表す小数点以下の桁数の既定値。6 なら 0.000001 未満を 0 にする
 PRUNE_DIGITS = 6
 
+# Limit で残すインフルエンス数の既定値
+LIMIT_COUNT = 4
+
 # 親・子の表の「微細なウェイト値を付与」で設定するウェイト。「微細ウェイトを残す」で残すウェイトの下限
 TINY_WEIGHT = 0.001
 
@@ -1284,6 +1287,25 @@ def _normalize_row(row, locked_columns):
     return [w if c in locked_columns else w * scale for c, w in enumerate(row)]
 
 
+def _normalize_reduced_row(row, reduced, locked_columns):
+    """一部のウェイトを 0 にした 1 頂点分のウェイトを正規化する. ロックされていないウェイトが残らず配分先が無ければ、0 にする前のウェイトを返す
+
+    Args:
+        row (list[float]): 0 にする前のウェイト
+        reduced (list[float]): 一部を 0 にしたウェイト
+        locked_columns (set[int]): ロックされているインフルエンスの列
+
+    Returns:
+        list[float]: 正規化したウェイト
+    """
+    # 0 にした分が誤差程度なら、配分先が無くても 0 にしてよい
+    if not any(w for c, w in enumerate(reduced) if c not in locked_columns) and sum(row) - sum(reduced) >= PRUNE_THRESHOLD:
+
+        return row
+
+    return _normalize_row(reduced, locked_columns)
+
+
 def prune_weights(obj, vertex_indices, normalize, digits=PRUNE_DIGITS):
     """指定した頂点で、小数点以下 digits 桁で表せる最小の値より小さいウェイトを 0 にする
 
@@ -1309,18 +1331,62 @@ def prune_weights(obj, vertex_indices, normalize, digits=PRUNE_DIGITS):
         """
         pruned = [0.0 if w < threshold and c not in locked_columns else w for c, w in enumerate(row)]
 
-        if not normalize:
+        return _normalize_reduced_row(row, pruned, locked_columns) if normalize else pruned
 
-            return pruned
+    _modify_vertex_weights(obj, vertex_indices, prune)
 
-        # 0 にした分の配分先が無い。誤差程度のウェイトなら 0 にしてよい
-        if not any(w for c, w in enumerate(pruned) if c not in locked_columns) and sum(row) - sum(pruned) >= PRUNE_THRESHOLD:
+
+def limit_influences(obj, vertex_indices, normalize, max_count=LIMIT_COUNT):
+    """指定した頂点で、ウェイトを持つインフルエンスが max_count を超えていれば、小さいウェイトから 0 にして max_count 以内に収める
+
+    超えていない頂点は変更しない。
+    ロックされているインフルエンスは数に含めるが、0 にしない。
+    正規化する場合、ロックされていないウェイトがすべて 0 になって配分先が無くなる頂点は変更しない。
+
+    Args:
+        obj (str): skinCluster を持つメッシュのトランスフォーム
+        vertex_indices (list[int]): 対象の頂点のインデックス
+        normalize (bool): True なら 0 にした後で正規化する
+        max_count (int, optional): 残すインフルエンス数. Defaults to LIMIT_COUNT.
+
+    Returns:
+        int: ロックされているインフルエンスのために max_count 以内に収められなかった頂点の数
+    """
+    exceeded_rows = []
+
+    def limit(row, locked_columns):
+        """1 頂点分のウェイトのインフルエンス数を制限する
+
+        Args:
+            row (list[float]): 1 頂点分のウェイト
+            locked_columns (set[int]): ロックされているインフルエンスの列。0 にしない
+
+        Returns:
+            list[float]: 制限したウェイト
+        """
+        excess = sum(1 for w in row if w != 0.0) - max_count
+
+        if excess <= 0:
 
             return row
 
-        return _normalize_row(pruned, locked_columns)
+        removable_columns = sorted((c for c, w in enumerate(row) if w != 0.0 and c not in locked_columns), key=lambda c: row[c])
+        limited = list(row)
 
-    _modify_vertex_weights(obj, vertex_indices, prune)
+        for c in removable_columns[:excess]:
+            limited[c] = 0.0
+
+        if normalize:
+            limited = _normalize_reduced_row(row, limited, locked_columns)
+
+        if sum(1 for w in limited if w != 0.0) > max_count:
+            exceeded_rows.append(limited)
+
+        return limited
+
+    _modify_vertex_weights(obj, vertex_indices, limit)
+
+    return len(exceeded_rows)
 
 
 def normalize_weights(obj, vertex_indices):
@@ -2898,6 +2964,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
     default_prune_digits = PRUNE_DIGITS
     min_prune_digits = 1
     max_prune_digits = 15
+    default_limit_count = LIMIT_COUNT
+    min_limit_count = 1
+    max_limit_count = 99
     header_row_color = "#4e7193"
     locked_row_color = "#666666"
     unbound_row_color = "#7a4660"
@@ -3428,20 +3497,28 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_round_digits.setValidator(QIntValidator(0, self.max_round_digits, self))
         self.le_round_digits.setToolTip("Round の桁数（小数点以下、0 - %d）\n3 ならウェイトを 0.001 単位に四捨五入します\n「編集後にRound」でも使います" % self.max_round_digits)
 
+        self.le_limit_count = QLineEdit(str(self.default_limit_count))
+        self.le_limit_count.setValidator(QIntValidator(self.min_limit_count, self.max_limit_count, self))
+        self.le_limit_count.setToolTip("Limit で残すインフルエンス数（%d - %d）\n超えている頂点で、小さいウェイトから 0 にします" % (self.min_limit_count, self.max_limit_count))
+
         round_row = QHBoxLayout()
         round_row.setSpacing(spacing)
 
-        for label, handler, digits_edit in (("Prune", self.on_prune, self.le_prune_digits), ("Round", self.on_round, self.le_round_digits), ("Normalize", self.on_normalize, None)):
+        for label, handler, value_edit in (("Prune", self.on_prune, self.le_prune_digits), ("Round", self.on_round, self.le_round_digits), ("Limit", self.on_limit, self.le_limit_count)):
+            if round_row.count():
+                round_row.addSpacing(round(12 * scale))
+
             button = QPushButton(label)
             button.clicked.connect(handler)
             round_row.addWidget(button, 1)
-
-            if digits_edit:
-                digits_edit.setFixedWidth(digits_edit.fontMetrics().horizontalAdvance("000") + round(12 * scale))
-                round_row.addWidget(digits_edit)
-                round_row.addSpacing(round(12 * scale))
+            value_edit.setFixedWidth(value_edit.fontMetrics().horizontalAdvance("000") + round(12 * scale))
+            round_row.addWidget(value_edit)
 
         column.addLayout(round_row)
+
+        normalize_button = QPushButton("Normalize")
+        normalize_button.clicked.connect(self.on_normalize)
+        column.addWidget(normalize_button)
 
         self.cb_round_after_edit = QCheckBox("編集後にRound")
         self.cb_keep_tiny_weights = QCheckBox("微細ウェイトを残す")
@@ -3560,6 +3637,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings["display_digits"] = str(self.default_display_digits)
         settings["round_digits"] = str(self.default_round_digits)
         settings["prune_digits"] = str(self.default_prune_digits)
+        settings["limit_count"] = str(self.default_limit_count)
         settings["normalize_joint"] = ""
         settings["apply_ratio"] = "1.0"
         settings["curve_sliders"] = dict(DEFAULT_CURVE_SLIDER_VALUES)
@@ -3591,6 +3669,9 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
             if "prune_digits" in settings:
                 self.le_prune_digits.setText(str(settings["prune_digits"]))
+
+            if "limit_count" in settings:
+                self.le_limit_count.setText(str(settings["limit_count"]))
 
             if "normalize_joint" in settings:
                 self.le_normalize_joint.setText(str(settings["normalize_joint"]))
@@ -3642,6 +3723,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         settings["display_digits"] = self.le_display_digits.text()
         settings["round_digits"] = self.le_round_digits.text()
         settings["prune_digits"] = self.le_prune_digits.text()
+        settings["limit_count"] = self.le_limit_count.text()
         settings["normalize_joint"] = self.le_normalize_joint.text()
         settings["apply_ratio"] = self.le_apply_ratio.text()
         settings["curve_sliders"] = self.curve_slider_values
@@ -3667,6 +3749,7 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.le_display_digits.textChanged.connect(self.save_settings)
         self.le_round_digits.textChanged.connect(self.save_settings)
         self.le_prune_digits.textChanged.connect(self.save_settings)
+        self.le_limit_count.textChanged.connect(self.save_settings)
         self.le_normalize_joint.textChanged.connect(self.save_settings)
         self.le_apply_ratio.textChanged.connect(self.save_settings)
 
@@ -4320,6 +4403,36 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
         self.update_table()
 
     @deco.undo_chunk
+    def on_limit(self, *args):
+        """選択頂点で、ウェイトを持つインフルエンスの数を Limit の数以内に収める. 正規化しない以外なら正規化する.
+
+        オブジェクトだけを選択している場合は全頂点を対象にする。
+
+        Args:
+            *args: Qt のシグナルから渡される引数。使わない
+        """
+        obj, vertex_indices = get_selected_object_and_vertices()
+
+        if obj is None or not is_skinned_mesh(obj):
+
+            return
+
+        if vertex_indices is None:
+            vertex_indices = list(range(cmds.polyEvaluate(obj, vertex=True)))
+
+        if not vertex_indices:
+
+            return
+
+        self.disable_normalization_if_needed(obj)
+        exceeded_count = limit_influences(obj, vertex_indices, self.get_normalize_mode() != NORMALIZE_NONE, self.get_limit_count())
+
+        if exceeded_count:
+            cmds.warning("ロックされているインフルエンスがあるため、%d 点の頂点を制限数以内に収められませんでした" % exceeded_count)
+
+        self.update_table()
+
+    @deco.undo_chunk
     def on_normalize(self, *args):
         """選択頂点のウェイトを正規化する.
 
@@ -4374,6 +4487,17 @@ class NN_ToolWindow(MayaQWidgetBaseMixin, QMainWindow):
 
         # 入力途中の 0 はバリデーターを通る
         return max(int(text), self.min_prune_digits) if text else self.default_prune_digits
+
+    def get_limit_count(self):
+        """Limit で残すインフルエンス数のエディットボックスの値を取得する.
+
+        Returns:
+            int: 残すインフルエンス数。空欄なら既定値
+        """
+        text = self.le_limit_count.text()
+
+        # 入力途中の 0 はバリデーターを通る
+        return max(int(text), self.min_limit_count) if text else self.default_limit_count
 
     def set_table_rows(self, object_name, rows, unbound_influences=(), uniform_by_name=None):
         """スプレッドシートの内容を設定する.
