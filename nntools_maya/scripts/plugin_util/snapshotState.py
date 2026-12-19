@@ -63,3 +63,29 @@ def set_weights(dp_obj, fn_skin, vtx_comp, influence_indices, weights):
 
     finally:
         pending_set_weights = None
+
+
+# undoableSetFaceVertexNormals に渡すデータ
+pending_set_face_vertex_normals = None
+
+
+def set_face_vertex_normals(dp_obj, normals, face_ids, vertex_ids):
+    """指定した頂点フェースの法線を設定する。Redo 時は同じ値を設定し直す。
+
+    Undo では値を戻さないので、先に cmds.polyNormalPerVertex でヒストリノードを作り、その Undo でノードごと取り消されるようにしておく。
+
+    Args:
+        dp_obj (om.MDagPath): メッシュのシェイプの DAG パス
+        normals (list[om.MVector]): 設定するオブジェクト空間の法線
+        face_ids (list[int]): normals の各要素に対応するフェースの ID
+        vertex_ids (list[int]): normals の各要素に対応する頂点の ID
+    """
+    global pending_set_face_vertex_normals
+
+    pending_set_face_vertex_normals = (dp_obj, normals, face_ids, vertex_ids)
+
+    try:
+        cmds.undoableSetFaceVertexNormals()
+
+    finally:
+        pending_set_face_vertex_normals = None
