@@ -76,7 +76,7 @@ def get_points_at_params(curve, params, space="world"):
     return points
 
 
-def fit_vertices_to_curve(vertices, curve, keep_ratio=True, multiplier=1.0, auto_reverse=True, space="world", surface_constraint=False, preserve_uv=False):
+def fit_vertices_to_curve(vertices, curve, keep_ratio=True, multiplier=1.0, auto_reverse=True, space="world", surface_constraint=False, preserve_uv=False, edge_constraint=False):
     """ [cmds] 頂点リストをカーブの形状に合わせる
 
     Args:
@@ -87,11 +87,12 @@ def fit_vertices_to_curve(vertices, curve, keep_ratio=True, multiplier=1.0, auto
         auto_reverse (bool, optional): 頂点の並び順とカーブの方向が不一致の場合に自動で調整する
         surface_constraint (bool, optional): True でサーフェスに拘束して移動する
         preserve_uv (bool, optional): True で UV を保持して移動する
+        edge_constraint (bool, optional): True でエッジに拘束して移動する｡ surface_constraint が True なら無視する
     """
     current_selections = cmds.ls(selection=True, flatten=True)
 
     params = []
-    xformConstraint = "surface" if surface_constraint else "none"
+    xformConstraint = "surface" if surface_constraint else "edge" if edge_constraint else "none"
 
     # 最初の頂点がカーブの始点より終点に近ければカーブ方向が逆と判断してカーブを反転させる
     if auto_reverse:
@@ -119,7 +120,7 @@ def fit_vertices_to_curve(vertices, curve, keep_ratio=True, multiplier=1.0, auto
         cmds.select(current_selections, replace=True)
 
 
-def fit_vertices_to_curve_lerp(vertices, curve1, curve2, alpha, keep_ratio=True, multiplier=1.0, auto_reverse=True, space="world", surface_constraint=False, preserve_uv=False):
+def fit_vertices_to_curve_lerp(vertices, curve1, curve2, alpha, keep_ratio=True, multiplier=1.0, auto_reverse=True, space="world", surface_constraint=False, preserve_uv=False, edge_constraint=False):
     """ [cmds] 頂点リストを複数のカーブを合成した形状に合わせる
 
     Args:
@@ -132,11 +133,12 @@ def fit_vertices_to_curve_lerp(vertices, curve1, curve2, alpha, keep_ratio=True,
         auto_reverse (bool, optional): 頂点の並び順とカーブの方向が不一致の場合に自動で調整する
         surface_constraint (bool, optional): True でサーフェスに拘束して移動する
         preserve_uv (bool, optional): True で UV を保持して移動する
+        edge_constraint (bool, optional): True でエッジに拘束して移動する｡ surface_constraint が True なら無視する
     """
     current_selections = cmds.ls(selection=True, flatten=True)
 
     params = []
-    xformConstraint = "surface" if surface_constraint else "none"
+    xformConstraint = "surface" if surface_constraint else "edge" if edge_constraint else "none"
 
     # 最初の頂点がカーブの始点より終点に近ければカーブ方向が逆と判断してカーブを反転させる
     if auto_reverse:

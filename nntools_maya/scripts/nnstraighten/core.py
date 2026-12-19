@@ -4,6 +4,7 @@ import maya.cmds as cmds
 
 import nnutil.core as nu
 import nnutil.display as nd
+import nnutil.ui as ui
 
 
 window_name = "NN_Straighten"
@@ -61,6 +62,7 @@ class NN_ToolWindow(object):
         self.sample_vts = []
         self.sample_points = []
         self.mode = self.MD_NONE
+        self.transform_options = ui.TransformOptions("NN_Straighten")
 
     def create(self):
         if cmds.window(self.window, exists=True):
@@ -105,6 +107,24 @@ class NN_ToolWindow(object):
 
         cmds.separator(width=window_width)
 
+        with ui.row_layout():
+            self.transform_options.constraint_check_box("surface", label="Surface")
+            self.transform_options.constraint_check_box("edge", label="Edge")
+
+        with ui.row_layout():
+            self.transform_options.preserve_uv_check_box()
+
+        cmds.separator(width=window_width)
+
+    def _move_vertex(self, vtx, point):
+        """UI の拘束と Preserve UVs の設定に従って頂点を移動する
+
+        Args:
+            vtx (str): 頂点を表すコンポーネント文字列
+            point (list[float]): 移動先のワールド座標
+        """
+        nu.set_vtx_coord(vtx, point, constraint=self.transform_options.constraint, preserve_uv=self.transform_options.preserve_uv)
+
     def onSample(self, *args):
         selections = nu.get_selection()
         self.sample_vts = nu.to_vtx(selections)
@@ -141,7 +161,7 @@ class NN_ToolWindow(object):
             for v in vts:
                 p = nu.get_vtx_coord(v)
                 np = nu.nearest_point_on_line(fp[0], fp[1], p)
-                nu.set_vtx_coord(v, np)
+                self._move_vertex(v, np)
 
             nd.message("linearize")
 
@@ -163,7 +183,7 @@ class NN_ToolWindow(object):
                 t0 = -(a*p[0] + b*p[1] + c*p[2] + d) / (a*a + b*b + c*c)
                 # 媒介変数表示の成分を平面方程式に代入して求めた Q の座標
                 q = (a*t0 + p[0], b*t0 + p[1], c*t0 + p[2])
-                nu.set_vtx_coord(vtx, q)
+                self._move_vertex(vtx, q)
 
             nd.message("flatten")
 
@@ -199,7 +219,7 @@ class NN_ToolWindow(object):
                 p = nu.get_vtx_coord(vtx)
                 t0 = -(a*p[0] + b*p[1] + c*p[2] + d) / (a*a + b*b + c*c)
                 q = (a*t0 + p[0], b*t0 + p[1], c*t0 + p[2])
-                nu.set_vtx_coord(vtx, q)
+                self._move_vertex(vtx, q)
 
             nd.message("flatten with camera")
 
@@ -215,7 +235,7 @@ class NN_ToolWindow(object):
         for v in vts:
             p = nu.get_vtx_coord(v)
             np = nu.nearest_point_on_line(fp[0], fp[1], p)
-            nu.set_vtx_coord(v, np)
+            self._move_vertex(v, np)
 
     def onLinearizeEndToEnd(self, *args):
         """
@@ -239,7 +259,7 @@ class NN_ToolWindow(object):
         for v in vts:
             p = nu.get_vtx_coord(v)
             np = nu.nearest_point_on_line(fp[0], fp[1], p)
-            nu.set_vtx_coord(v, np)
+            self._move_vertex(v, np)
 
 
 def showNNToolWindow():

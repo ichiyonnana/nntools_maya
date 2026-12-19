@@ -465,17 +465,23 @@ def get_vtx_coord(vtx):
     return cmds.xform(vtx, q=True, ws=True, t=True)
 
 
-def set_vtx_coord(vtx, point):
+def set_vtx_coord(vtx, point, constraint="none", preserve_uv=False):
     """ [cmds] maya.cmds のコンポーネント文字列から座標を設定
 
     Args:
         vtx (str): 頂点を表すコンポーネント文字列
         point(list[float, float, float]): 設定するワールド座標
+        constraint (str, optional): 移動の拘束。"none", "surface", "edge" のいずれか. Defaults to "none".
+        preserve_uv (bool, optional): True で UV を保持して移動する. Defaults to False.
 
     Returns:
         None
     """
-    cmds.xform(vtx, ws=True, t=point)
+    if constraint == "none" and not preserve_uv:
+        cmds.xform(vtx, ws=True, t=point)
+
+    else:
+        cmds.move(point[0], point[1], point[2], vtx, worldSpace=True, absolute=True, xformConstraint=constraint, preserveUV=preserve_uv)
 
 
 def get_uv_coord(uv):
