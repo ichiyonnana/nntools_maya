@@ -992,7 +992,7 @@ def align_horizontally(each_polyline=True, axis="y", constraint="edge", preserve
 
 
 def rename_dialog():
-    selections = cmds.ls(selection=True)
+    selections = cmds.ls(selection=True, long=True)
 
     if selections:
         current_name = re.sub(r"^.*\|", "", selections[0])
@@ -1010,7 +1010,8 @@ def rename_dialog():
         if ret == "OK":
             new_name = cmds.promptDialog(q=True, text=True)
 
-            for obj in selections:
+            # 子のリネームでは親のフルパスが変わらないので、階層の深いものから処理する
+            for obj in sorted(selections, key=lambda x: x.count("|"), reverse=True):
                 cmds.rename(obj, new_name)
 
 
