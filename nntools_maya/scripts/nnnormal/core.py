@@ -43,7 +43,9 @@ option_mode = ("NN_Normal_mode", MODE_ADD)
 option_offsets = {(mode, axis): ("NN_Normal_%s_%s" % (mode, axis), 1.0 if mode == MODE_MUL else 0.0) for mode in OFFSET_STEPS for axis in AXES}
 option_smooth_rate = ("NN_Normal_smoothRate", 0.25)
 option_average_rate = ("NN_Normal_averageRate", 0.25)
+option_neutral_rate = ("NN_Normal_neutralRate", 0.25)
 option_distance_weighted = ("NN_Normal_distanceWeighted", True)
+option_keep_border = ("NN_Normal_keepBorder", False)
 option_space = ("NN_Normal_space", SPACE_WORLD)
 
 # これより短いベクトルは向きが定まらないとみなす
@@ -795,7 +797,7 @@ def get_adjacent_normal(mesh, vertex_id, face_ids, distance_weighted):
 
 
 @undoable_edit
-def smooth_normal(rate, distance_weighted=True, detached=False, space=SPACE_WORLD):
+def smooth_normal(rate, distance_weighted=True, detached=False, keep_border=False, space=SPACE_WORLD):
     """選択範囲の法線に、隣接頂点の平均法線をブレンドする.
 
     頂点単位で選択された頂点は、ハードエッジを無視して頂点内の法線を統一する。
@@ -805,6 +807,7 @@ def smooth_normal(rate, distance_weighted=True, detached=False, space=SPACE_WORL
         rate (float): ブレンド率。1.0 で隣接頂点の平均になる
         distance_weighted (bool, optional): エッジが短いほど重くするか. Defaults to True.
         detached (bool, optional): 頂点単位で選択された頂点も、ハードエッジで区切られたまとまりごとに処理するか. Defaults to False.
+        keep_border (bool, optional): ポリゴンボーダーにつながる頂点を変更しないか. まとまりごとに処理する頂点では、選択範囲の境界に入れたものも含むハードエッジにつながる頂点も変更しない. Defaults to False.
         space (str, optional): 計算に使う空間。SPACE_WORLD / SPACE_OBJECT. Defaults to SPACE_WORLD.
     """
     for mesh, target in prepare_edit(space):
@@ -812,7 +815,13 @@ def smooth_normal(rate, distance_weighted=True, detached=False, space=SPACE_WORL
 
         for vi in {vi for fi, vi in target.face_vertices}:
             if vi in target.vertices and not detached:
+                if keep_border and any(len(mesh.edge_faces[ei]) == 1 for ei in mesh.vertex_edges[vi]):
+                    continue
+
                 groups = [set(mesh.vertex_faces[vi])]
+
+            elif keep_border and any(not mesh.smooths[ei] or len(mesh.edge_faces[ei]) == 1 for ei in mesh.vertex_edges[vi]):
+                continue
 
             else:
                 groups = [group for group in split_by_hard_edges(mesh, vi) if all((fi, vi) in target.face_vertices for fi in group)]
@@ -877,6 +886,34 @@ def reset_normal(space=SPACE_WORLD):
             sums[vi] = sums.get(vi, om.MVector()) + mesh.get_face_normal(fi)
 
         finish_edit(mesh, {(fi, vi): sums[vi].normal() for fi, vi in target.face_vertices if sums[vi].length() > ZERO_LENGTH})
+
+
+@undoable_edit
+def neutral_normal(rate, space=SPACE_WORLD):
+    """選択範囲の法線に、Reset と同じ向きをブレンドする.
+
+    Args:
+        rate (float): ブレンド率。1.0 で Reset と同じ向きになる
+        space (str, optional): 計算に使う空間。SPACE_WORLD / SPACE_OBJECT. Defaults to SPACE_WORLD.
+    """
+    for mesh, target in prepare_edit(space):
+        sums = {}
+
+        for fi, vi in target.face_vertices:
+            sums[vi] = sums.get(vi, om.MVector()) + mesh.get_face_normal(fi)
+
+        normals = {}
+
+        for fi, vi in target.face_vertices:
+            if sums[vi].length() <= ZERO_LENGTH:
+                continue
+
+            normal = blend_normal(mesh.normals[(fi, vi)], sums[vi].normal(), rate)
+
+            if normal is not None:
+                normals[(fi, vi)] = normal
+
+        finish_edit(mesh, normals)
 
 
 @undoable_edit
@@ -1173,11 +1210,17 @@ class NN_ToolWindow(object):
             with ui.row_layout():
                 ui.header(label="")
                 self.cb_distance_weighted = ui.check_box(label="Distance Weighted", v=load_option(option_distance_weighted), cc=functools.partial(save_option, option_distance_weighted))
+                self.cb_keep_border = ui.check_box(label="Keep Border", v=load_option(option_keep_border), cc=functools.partial(save_option, option_keep_border))
 
             with ui.row_layout():
                 ui.header(label="")
                 ui.button(label="Average", c=self.on_average)
                 self.average_field = self.add_rate_controls(option_average_rate)
+
+            with ui.row_layout():
+                ui.header(label="")
+                ui.button(label="Neutral", c=self.on_neutral)
+                self.neutral_field = self.add_rate_controls(option_neutral_rate)
 
             ui.separator(width=ui.width(10), height=ui.height(0.5))
 
@@ -1300,11 +1343,21 @@ class NN_ToolWindow(object):
 
     def on_smooth(self, *args):
         """Smooth ボタンのハンドラ. Shift で Detached Smooth になる."""
-        smooth_normal(ui.get_value(self.smooth_field), distance_weighted=ui.get_value(self.cb_distance_weighted), detached=ui.is_shift(), space=self.space)
+        smooth_normal(
+            ui.get_value(self.smooth_field),
+            distance_weighted=ui.get_value(self.cb_distance_weighted),
+            detached=ui.is_shift(),
+            keep_border=ui.get_value(self.cb_keep_border),
+            space=self.space
+        )
 
     def on_average(self, *args):
         """Average ボタンのハンドラ."""
         average_normal(ui.get_value(self.average_field), space=self.space)
+
+    def on_neutral(self, *args):
+        """Neutral ボタンのハンドラ."""
+        neutral_normal(ui.get_value(self.neutral_field), space=self.space)
 
     def on_reverse(self, *args):
         """Reverse ボタンのハンドラ."""
