@@ -43,6 +43,7 @@ option_mode = ("NN_Normal_mode", MODE_ADD)
 option_offsets = {(mode, axis): ("NN_Normal_%s_%s" % (mode, axis), 1.0 if mode == MODE_MUL else 0.0) for mode in OFFSET_STEPS for axis in AXES}
 option_smooth_rate = ("NN_Normal_smoothRate", 0.25)
 option_average_rate = ("NN_Normal_averageRate", 0.25)
+option_neutral_rate = ("NN_Normal_neutralRate", 0.25)
 option_distance_weighted = ("NN_Normal_distanceWeighted", True)
 option_space = ("NN_Normal_space", SPACE_WORLD)
 
@@ -880,6 +881,34 @@ def reset_normal(space=SPACE_WORLD):
 
 
 @undoable_edit
+def neutral_normal(rate, space=SPACE_WORLD):
+    """選択範囲の法線に、Reset と同じ向きをブレンドする.
+
+    Args:
+        rate (float): ブレンド率。1.0 で Reset と同じ向きになる
+        space (str, optional): 計算に使う空間。SPACE_WORLD / SPACE_OBJECT. Defaults to SPACE_WORLD.
+    """
+    for mesh, target in prepare_edit(space):
+        sums = {}
+
+        for fi, vi in target.face_vertices:
+            sums[vi] = sums.get(vi, om.MVector()) + mesh.get_face_normal(fi)
+
+        normals = {}
+
+        for fi, vi in target.face_vertices:
+            if sums[vi].length() <= ZERO_LENGTH:
+                continue
+
+            normal = blend_normal(mesh.normals[(fi, vi)], sums[vi].normal(), rate)
+
+            if normal is not None:
+                normals[(fi, vi)] = normal
+
+        finish_edit(mesh, normals)
+
+
+@undoable_edit
 def unlock_normal():
     """選択範囲の法線のロックを解除する."""
     for mesh, target in prepare_edit():
@@ -1179,6 +1208,11 @@ class NN_ToolWindow(object):
                 ui.button(label="Average", c=self.on_average)
                 self.average_field = self.add_rate_controls(option_average_rate)
 
+            with ui.row_layout():
+                ui.header(label="")
+                ui.button(label="Neutral", c=self.on_neutral)
+                self.neutral_field = self.add_rate_controls(option_neutral_rate)
+
             ui.separator(width=ui.width(10), height=ui.height(0.5))
 
             with ui.row_layout():
@@ -1305,6 +1339,10 @@ class NN_ToolWindow(object):
     def on_average(self, *args):
         """Average ボタンのハンドラ."""
         average_normal(ui.get_value(self.average_field), space=self.space)
+
+    def on_neutral(self, *args):
+        """Neutral ボタンのハンドラ."""
+        neutral_normal(ui.get_value(self.neutral_field), space=self.space)
 
     def on_reverse(self, *args):
         """Reverse ボタンのハンドラ."""
